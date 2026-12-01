@@ -5,6 +5,7 @@
          font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   .wrap { max-width: 1100px; margin: 0 auto; }
   h1 { font-size: 1.1rem; letter-spacing: .18em; text-transform: uppercase; margin: 0 0 .25rem; }
+  h2 { font-size: .85rem; letter-spacing: .12em; text-transform: uppercase; margin: 0 0 .5rem; }
   .sub { color: var(--muted); margin: 0 0 1.5rem; font-size: .85rem; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
@@ -16,6 +17,7 @@
   button.ghost { background: transparent; color: var(--fg); border: 1px solid var(--line); }
   button.danger { background: transparent; color: #c53030; border: 1px solid var(--line); }
   button:disabled { opacity: .5; cursor: default; }
+  .panel { border: 1px solid var(--line); padding: .8rem .9rem; margin-bottom: 1.5rem; }
   .tools { display: grid; gap: .6rem; }
   .tool { border: 1px solid var(--line); padding: .7rem .8rem; }
   .tool.pending { border-left: 3px solid var(--accent); }
@@ -37,12 +39,61 @@
   .actions select { padding: .35rem .4rem; font-size: .82rem; }
   .empty { color: var(--muted); }
   .err { color: #c53030; }
+  .orphan { color: #c53030; font-size: .78rem; flex: 1 1 100%; }
+  .orphan option { color: inherit; }
+  .hint { color: var(--muted); font-size: .8rem; margin: .4rem 0 0; }
+  .who { color: var(--muted); font-size: .72rem; text-transform: uppercase; letter-spacing: .1em; }
+  /* credentials panel */
+  .cred-form { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .6rem; }
+  .cred-form input, .cred-form select { flex: 1 1 10rem; }
+  .cred-form button { flex: 0 0 auto; }
+  .cred { border: 1px solid var(--line); padding: .5rem .6rem; margin-bottom: .4rem; }
+  .cred header { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; }
+  .cred .value { color: var(--muted); font-size: .8rem; word-break: break-all; }
+  .cred .bound { color: var(--muted); font-size: .78rem; margin: .25rem 0 0; }
+  /* binding form */
+  .binding { margin-top: .7rem; border-top: 1px dashed var(--line); padding-top: .7rem; }
+  .source { margin-top: .5rem; }
+  .source .file { margin-top: .4rem; }
+  .source .file .name { font-size: .78rem; color: var(--muted); }
+  pre { margin: .25rem 0 0; padding: .5rem .6rem; background: rgba(127,127,127,.08); overflow: auto;
+        white-space: pre-wrap; word-break: break-word; font-size: .78rem; max-height: 18rem; }
+  .sha { word-break: break-all; font-size: .75rem; color: var(--muted); }
+  .warnbox { margin: .5rem 0 0; padding: .5rem .7rem; border-left: 3px solid #b7791f;
+             background: rgba(183,121,31,.1); font-size: .82rem; white-space: pre-wrap; word-break: break-word; }
+  .hintbox { margin: .5rem 0 0; padding: .5rem .7rem; border-left: 3px solid var(--accent);
+             background: rgba(127,127,127,.08); font-size: .82rem; }
+  .env-row { display: flex; gap: .5rem; align-items: center; margin-top: .4rem; flex-wrap: wrap; }
+  .env-row code { flex: 0 0 auto; }
+  .env-row select { flex: 1 1 10rem; }
+  .env-row .arrow { color: var(--muted); }
+  .diff { margin-top: .5rem; }
+  .diff .file { margin-top: .4rem; }
 {% endblock %}
 {% block body %}
 <div class="wrap">
   <h1><img class="logo" src="/loutre-tete.svg" alt="">isidore &middot; tools</h1>
   <p class="sub"><a id="back" href="/">&larr; tasks</a> &middot; tool registry &middot; <span id="count">0</span> tools
-     &middot; approving is the only way a tool becomes global</p>
+     &middot; approving is the only way a tool becomes global &middot; credentials are bound by a human to a reviewed version</p>
+
+  <section class="panel" id="credentials">
+    <h2>credentials &amp; config</h2>
+    <p class="hint">Secrets are write-only after saving: the plaintext is never returned to this page or to the
+       agent. Binding a secret to a <code>command</code> tool hands it to whoever wrote that tool's source, so the
+       binding form below shows the exact source and <code>provenance.sha256</code> you are approving.</p>
+    <div id="cred-list"><p class="empty">Loading…</p></div>
+    <form class="cred-form" id="cred-form">
+      <input id="cred-key" placeholder="key (e.g. github_token)" required>
+      <select id="cred-kind" title="secret values are write-only; config values are readable">
+        <option value="secret">secret</option>
+        <option value="config">config</option>
+      </select>
+      <input id="cred-value" type="password" placeholder="value" autocomplete="new-password" required>
+      <input id="cred-desc" placeholder="description (optional)">
+      <button type="submit">save</button>
+    </form>
+    <p class="err" id="cred-err" hidden></p>
+  </section>
 
   <div class="filters">
     <label>scope
@@ -86,9 +137,18 @@ function fmtTime(iso) {
   return isNaN(d) ? esc(iso) : esc(d.toLocaleString());
 }
 
+/** Parameter names that let the agent choose WHICH resource is touched (§1.2.3). */
+const RESOURCE_HINTS = ["repo", "org", "owner", "url", "host", "account", "project", "calendar"];
+function resourceHints(manifest) {
+  const props = (manifest && manifest.input_schema && manifest.input_schema.properties) || {};
+  return Object.keys(props).filter((name) => RESOURCE_HINTS.some((hint) => name.toLowerCase().includes(hint)));
+}
+
 // Remember rollback selections and re-render only on change, so the 3s
 // refresh does not disturb a selection or an open confirm dialog.
 const rollbackChoice = new Map();
+const bindingCache = new Map();
+let credentialKeys = [];
 let lastSig = null;
 
 function provenance(m) {
@@ -96,8 +156,135 @@ function provenance(m) {
   const who = p.origin === "builtin" ? "builtin" : esc(p.origin || "?");
   const root = p.root_id ? `root ${esc(p.root_id)}` : "no owner";
   const task = p.task_id ? ` · task ${esc(p.task_id)}` : "";
-  const sha = p.sha256 ? ` · sha256 ${esc(String(p.sha256).slice(0, 12))}…` : "";
+  const sha = p.sha256 ? ` · sha256 ${esc(p.sha256)}` : "";
   return `${who} · ${root}${task} · ${fmtTime(p.created_at)}${sha}`;
+}
+
+/** One stored credential/config row: metadata, binding references and delete. */
+function credentialCard(c) {
+  const bound = Array.isArray(c.bound_to) && c.bound_to.length
+    ? `<p class="bound">bound to ${c.bound_to.map((b) => `${esc(b.tool_name)} (v${esc(b.version)})`).join(", ")}</p>`
+    : "";
+  const value = c.kind === "config" && c.value !== undefined
+    ? `<span class="value">= ${esc(c.value)}</span>`
+    : `<span class="value">= •••••••• (write-only)</span>`;
+  return `<article class="cred" data-cred="${esc(c.key)}">
+    <header>
+      <span class="name">${esc(c.key)}</span>
+      <span class="badge">${esc(c.kind)}</span>
+      ${value}
+      <span class="id">${fmtTime(c.updated_at)}</span>
+      <button class="danger" data-act="cred-delete" data-key="${esc(c.key)}">delete</button>
+    </header>
+    ${c.description ? `<p class="meta">${esc(c.description)}</p>` : ""}
+    ${bound}
+  </article>`;
+}
+
+function renderCredentials(credentials) {
+  $("cred-list").innerHTML = credentials.length
+    ? credentials.map(credentialCard).join("")
+    : '<p class="empty">No credentials stored yet.</p>';
+  document.querySelectorAll('button[data-act="cred-delete"]').forEach((b) => {
+    b.onclick = async () => {
+      const key = b.dataset.key;
+      b.disabled = true;
+      try {
+        try {
+          await api("/api/credentials/" + encodeURIComponent(key), {method: "DELETE"});
+        } catch (e) {
+          if (/referenced by/.test(e.message)) {
+            if (!confirm(`Credential "${key}" is bound to tools. Force-delete and orphan those bindings?`)) {
+              b.disabled = false;
+              return;
+            }
+            await api("/api/credentials/" + encodeURIComponent(key) + "?force=1", {method: "DELETE"});
+          } else {
+            throw e;
+          }
+        }
+        refresh(true);
+      } catch (e) { alert(e.message); b.disabled = false; }
+    };
+  });
+}
+
+/**
+ * The version-pinned binding form for one tool. Renders the tool source and
+ * provenance.sha256 INLINE (per the threat model, approving a binding without
+ * reading the source is approving exfiltration), flags resource-selecting
+ * parameters, and is loud when the binding is stale.
+ */
+function bindingSection(entry) {
+  const index = entry.index;
+  const m = entry.manifest;
+  const info = bindingCache.get(index.id) || {};
+  const binding = info.binding || null;
+  const stale = !!info.stale;
+  const required = Array.isArray(m && m.required_credentials) ? m.required_credentials : [];
+  if (!required.length && !binding) return "";
+
+  const files = (m && m.command && m.command.files) || (m && m.files) || {};
+  const fileNames = Object.keys(files);
+  const source = fileNames.length
+    ? `<div class="source">
+         <p class="meta">source v${esc(m.version)} · provenance.sha256 <span class="sha">${esc((m.provenance || {}).sha256 || "")}</span></p>
+         ${fileNames.map((name) => `<div class="file"><span class="name">${esc(name)}</span><pre>${esc(files[name])}</pre></div>`).join("")}
+       </div>`
+    : `<p class="meta">source v${esc(m ? m.version : "?")} · provenance.sha256 <span class="sha">${esc((m && m.provenance || {}).sha256 || "")}</span> (no files)</p>`;
+
+  const env = (binding && binding.env) || {};
+  const names = required.slice();
+  for (const name of Object.keys(env)) if (!names.includes(name)) names.push(name);
+  const rows = names.length
+    ? names.map((name) => {
+        const chosen = env[name] || "";
+        // A bound credential that was force-deleted no longer appears in
+        // credentialKeys. Surface it instead of silently showing "(choose
+        // credential)", and never submit the missing key as a valid choice.
+        const orphaned = chosen !== "" && !credentialKeys.includes(chosen);
+        const options = credentialKeys
+          .map((key) => `<option value="${esc(key)}"${key === chosen ? " selected" : ""}>${esc(key)}</option>`)
+          .join("");
+        const orphanOption = orphaned
+          ? `<option value="" selected disabled>${esc(chosen)} (deleted / missing)</option>`
+          : "";
+        const warning = orphaned
+          ? `<span class="orphan">⚠️ bound credential “${esc(chosen)}” no longer exists — choose a replacement or unbind</span>`
+          : "";
+        return `<div class="env-row"><code>${esc(name)}</code><span class="arrow">→</span>
+          <select data-env-name="${esc(name)}"${orphaned ? ' data-orphaned="true"' : ""}><option value="">(choose credential)</option>${orphanOption}${options}</select>${warning}</div>`;
+      }).join("")
+    : '<p class="hint">This tool declares no <code>required_credentials</code>; a binding can still name an env var.</p>';
+
+  const staleWarning = stale
+    ? `<p class="warnbox">⚠️ v${esc(binding.version)} approved · v${esc(index.current_version)} published — review &amp; re-bind.
+         <a href="#diff-${esc(index.id)}" data-diff="${esc(index.id)}" data-bound-version="${esc(binding.version)}">view version diff</a>
+       </p>`
+    : "";
+  const boundInfo = binding
+    ? `<p class="meta">bound v${esc(binding.version)} · source_sha256 <span class="sha">${esc(binding.source_sha256)}</span>${binding.note ? ` · ${esc(binding.note)}` : ""}</p>`
+    : '<p class="meta">not bound — the tool runs with these env vars absent</p>';
+  const hints = resourceHints(m);
+  const hintBox = hints.length
+    ? `<p class="hintbox">⚠️ ${hints.map((name) => `<code>${esc(name)}</code> lets the agent choose the target — consider pinning it as <code>config</code> instead`).join("; ")}.</p>`
+    : "";
+
+  return `<div class="binding" data-binding-section="${esc(index.id)}">
+    <span class="who">credential binding</span>
+    <p class="meta">requested env: ${required.length ? required.map((n) => `<code>${esc(n)}</code>`).join(", ") : "(none declared)"} · pinned to the reviewed version, never to current_version</p>
+    ${source}
+    ${boundInfo}
+    ${staleWarning}
+    ${hintBox}
+    <div class="env-rows" data-binding="${esc(index.id)}" data-expected-version="${esc(index.current_version)}">${rows}</div>
+    <input data-note="${esc(index.id)}" placeholder="binding note (optional)" value="${binding && binding.note ? esc(binding.note) : ""}">
+    <div class="actions">
+      <button data-act="bind" data-id="${esc(index.id)}">save binding</button>
+      ${binding ? `<button class="danger" data-act="unbind" data-id="${esc(index.id)}">unbind</button>` : ""}
+    </div>
+    <div class="diff" id="diff-${esc(index.id)}" hidden></div>
+  </div>`;
 }
 
 function toolCard(entry) {
@@ -120,7 +307,7 @@ function toolCard(entry) {
     </select>
     <button class="ghost" data-act="rollback" data-id="${esc(id)}">rollback</button>` : "";
   return `
-  <article class="tool ${index.status === "pending_approval" ? "pending" : ""}">
+  <article class="tool ${index.status === "pending_approval" ? "pending" : ""}" id="tool-${esc(id)}">
     <header>
       <span class="name">${esc(index.name)}</span>
       <span class="id">${esc(id)}</span>
@@ -130,14 +317,17 @@ function toolCard(entry) {
       <span class="id">v${esc(index.current_version)} of ${esc(versions.join(", "))}</span>
     </header>
     ${m && m.description ? `<p class="desc">${esc(m.description)}</p>` : ""}
+    ${m && m.requires_approval ? `<p class="hint">requires human approval before every execution</p>` : ""}
     ${index.status === "pending_approval" ? `<p class="reason">promotion reason: ${esc(index.promotion_reason || "(none given)")}</p>` : ""}
     <p class="meta">${provenance(m)}</p>
     <div class="actions">${buttons.join("")}${rollback}</div>
+    ${bindingSection(entry)}
   </article>`;
 }
 
-function render(tools) {
+function render(tools, credentials) {
   $("count").textContent = tools.length;
+  renderCredentials(credentials);
   if (!tools.length) { $("tools").innerHTML = '<p class="empty">No tools match.</p>'; return; }
   $("tools").innerHTML = tools.map(toolCard).join("");
   document.querySelectorAll("select[data-version]").forEach((sel) => {
@@ -159,12 +349,37 @@ function render(tools) {
         refresh(true);
         return;
       }
+      if (act === "bind") {
+        const section = document.querySelector(`[data-binding-section="${CSS.escape(id)}"]`);
+        const expected = section ? Number(section.querySelector("[data-binding]").dataset.expectedVersion) : undefined;
+        const env = {};
+        section.querySelectorAll("[data-env-name]").forEach((sel) => { if (sel.value) env[sel.dataset.envName] = sel.value; });
+        const noteEl = document.querySelector(`[data-note="${CSS.escape(id)}"]`);
+        if (!Object.keys(env).length) { alert("Choose at least one credential for an env var."); return; }
+        b.disabled = true;
+        try {
+          const note = noteEl && noteEl.value ? noteEl.value : undefined;
+          await api("/api/tools/" + encodeURIComponent(id) + "/credentials",
+            {method: "PUT", body: JSON.stringify({expected_version: expected, env, ...(note ? {note} : {})})});
+        } catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "unbind") {
+        if (!confirm("Remove this credential binding? The tool will run without these env vars.")) return;
+        b.disabled = true;
+        try { await api("/api/tools/" + encodeURIComponent(id) + "/credentials", {method: "DELETE"}); }
+        catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
       if (act === "delete" && !confirm("Delete this tool, all its versions and every cached copy?")) return;
       b.disabled = true;
       try {
         if (act === "delete") {
           await api("/api/tools/" + encodeURIComponent(id), {method: "DELETE"});
           rollbackChoice.delete(id);
+          bindingCache.delete(id);
         } else if (act === "rollback") {
           const sel = document.querySelector(`select[data-version="${CSS.escape(id)}"]`);
           const version = Number(sel ? sel.value : rollbackChoice.get(id));
@@ -178,6 +393,40 @@ function render(tools) {
       refresh(true);
     };
   });
+  document.querySelectorAll("a[data-diff]").forEach((a) => {
+    a.onclick = (ev) => { ev.preventDefault(); void showDiff(a.dataset.diff, Number(a.dataset.boundVersion)); };
+  });
+}
+
+/** Naive line diff (lines only in old are removed, only in new are added). */
+function lineDiff(oldText, newText) {
+  const before = String(oldText ?? "").split("\n");
+  const after = String(newText ?? "").split("\n");
+  const beforeSet = new Set(before);
+  const afterSet = new Set(after);
+  const out = [];
+  for (const line of before) if (!afterSet.has(line)) out.push("- " + line);
+  for (const line of after) if (!beforeSet.has(line)) out.push("+ " + line);
+  return out.join("\n");
+}
+
+/** Fetch the bound version and the current version and show the source diff. */
+async function showDiff(id, boundVersion) {
+  const container = document.getElementById("diff-" + id);
+  if (!container) return;
+  container.hidden = false;
+  container.innerHTML = '<p class="hint">loading diff…</p>';
+  try {
+    const current = (await api("/api/tools/" + encodeURIComponent(id))).manifest || {};
+    const bound = (await api("/api/tools/" + encodeURIComponent(id) + "?version=" + encodeURIComponent(boundVersion))).manifest || {};
+    const oldFiles = (bound.command && bound.command.files) || bound.files || {};
+    const newFiles = (current.command && current.command.files) || current.files || {};
+    const names = [...new Set([...Object.keys(oldFiles), ...Object.keys(newFiles)])].sort();
+    container.innerHTML = `<p class="meta">v${esc(boundVersion)} → v${esc(current.version)} source diff</p>` +
+      names.map((name) => `<div class="file"><span class="id">${esc(name)}</span><pre>${esc(lineDiff(oldFiles[name], newFiles[name]) || "(no changes)")}</pre></div>`).join("");
+  } catch (e) {
+    container.innerHTML = `<p class="err">${esc(e.message)}</p>`;
+  }
 }
 
 async function refresh(force) {
@@ -187,12 +436,53 @@ async function refresh(force) {
   const qs = params.toString();
   try {
     const tools = (await api("/api/tools" + (qs ? "?" + qs : ""))).tools || [];
-    const sig = JSON.stringify(tools);
+    const credentials = (await api("/api/credentials")).credentials || [];
+    credentialKeys = credentials.map((c) => c.key);
+    const boundToolIds = new Set(credentials.flatMap((c) => (c.bound_to || []).map((b) => b.tool_id)));
+    const liveIds = new Set(tools.map((t) => t.index.id));
+    for (const id of [...bindingCache.keys()]) if (!liveIds.has(id)) bindingCache.delete(id);
+    // Only tools that declare a request or already hold a binding need the
+    // extra per-tool binding fetch. On a full refresh also fetch EVERY tool:
+    // a force-deleted credential is absent from /api/credentials (so it is not
+    // in boundToolIds) and may sit on an env var not listed in
+    // required_credentials — fetching all tools surfaces such orphaned
+    // bindings; the periodic refresh keeps them visible via bindingCache.
+    const needBinding = tools.filter(
+      (t) =>
+        (t.manifest && Array.isArray(t.manifest.required_credentials) && t.manifest.required_credentials.length) ||
+        boundToolIds.has(t.index.id) ||
+        force,
+    );
+    await Promise.all(needBinding.map(async (t) => {
+      try { bindingCache.set(t.index.id, await api("/api/tools/" + encodeURIComponent(t.index.id) + "/credentials")); }
+      catch { bindingCache.delete(t.index.id); }
+    }));
+    const sig = JSON.stringify({tools, credentials});
     if (!force && sig === lastSig) return;
     lastSig = sig;
-    render(tools);
+    render(tools, credentials);
   } catch (e) { $("tools").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
+
+$("cred-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const key = $("cred-key").value.trim();
+  const value = $("cred-value").value;
+  const kind = $("cred-kind").value;
+  const description = $("cred-desc").value;
+  const err = $("cred-err");
+  err.hidden = true;
+  try {
+    await api("/api/credentials/" + encodeURIComponent(key), {method: "PUT", body: JSON.stringify({value, kind, description})});
+    $("cred-key").value = "";
+    $("cred-value").value = "";
+    $("cred-desc").value = "";
+    refresh(true);
+  } catch (e) {
+    err.textContent = e.message;
+    err.hidden = false;
+  }
+};
 
 $("scope").onchange = () => refresh(true);
 $("status").onchange = () => refresh(true);

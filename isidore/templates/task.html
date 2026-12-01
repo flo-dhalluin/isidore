@@ -73,6 +73,16 @@
   button:disabled { opacity: .5; cursor: default; }
   .hint { color: var(--muted); font-size: .8rem; margin-top: .4rem; }
   .warn { color: #b7791f; font-size: .8rem; margin: .4rem 0 0; }
+  /* Pending out-of-band approvals, polled while the task runs. */
+  .approvals:empty { display: none; }
+  .approval { border: 1px solid #b7791f; border-left: 3px solid #b7791f; padding: .7rem .8rem;
+              background: rgba(183,121,31,.08); }
+  .approval header { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+  .approval .tool-name { font-weight: 600; }
+  .approval .approval-summary { margin: .4rem 0 0; white-space: pre-wrap; word-break: break-word; }
+  .approval .untrusted { color: #b7791f; font-size: .82rem; margin: .4rem 0 0; }
+  .approval pre { margin: .5rem 0 0; }
+  .approval .actions { display: flex; gap: .5rem; margin-top: .6rem; }
   textarea.drag-over { border-color: var(--accent); background: rgba(127,127,127,.06); }
   .upload-chips { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .5rem; }
   .upload-chips:empty { display: none; }
@@ -96,7 +106,10 @@
   <button class="danger" id="delete" hidden>delete</button>
 </header>
 
-<main><div class="inner" id="turns"><p class="empty">Loading…</p></div></main>
+<main><div class="inner">
+  <div id="approvals" class="approvals"></div>
+  <div id="turns"><p class="empty">Loading…</p></div>
+</div></main>
 
 <form id="ask">
   <div class="composer">
@@ -362,6 +375,55 @@ function turn(task) {
     </article>`;
 }
 
+function approvalCard(a) {
+  const args = a.args && Object.keys(a.args).length
+    ? `<pre class="approval-args">${esc(JSON.stringify(a.args, null, 2))}</pre>` : "";
+  // Agent-authored summaries are untrusted prose gating a real action; the
+  // marker is not optional (see docs/briefs/tool-plan.md section 2.2.3).
+  const untrusted = a.summary_source === "agent"
+    ? `<p class="untrusted">⚠️ description provided by the agent — not verified by isidore</p>` : "";
+  const tool = esc(a.tool_name || "tool") +
+    (a.tool_version === null || a.tool_version === undefined ? "" : " v" + esc(a.tool_version));
+  return `<article class="approval" data-approval="${esc(a.id)}">
+    <header><span class="who">approval required</span> <span class="tool-name">${tool}</span>
+      <span class="id">${esc(a.id)}</span></header>
+    ${untrusted}
+    <p class="approval-summary">${esc(a.summary)}</p>
+    ${args}
+    <div class="actions">
+      <button data-approve="${esc(a.id)}">Approve</button>
+      <button class="danger" data-deny="${esc(a.id)}">Deny</button>
+    </div>
+  </article>`;
+}
+
+function renderApprovals(list) {
+  $("approvals").innerHTML = list.map(approvalCard).join("");
+  document.querySelectorAll("[data-approve]").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await api("/api/approvals/" + encodeURIComponent(b.dataset.approve) + "/approve", {method: "POST", body: "{}"}); }
+      catch (e) { alert(e.message); }
+      refreshApprovals();
+    };
+  });
+  document.querySelectorAll("[data-deny]").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await api("/api/approvals/" + encodeURIComponent(b.dataset.deny) + "/deny", {method: "POST", body: "{}"}); }
+      catch (e) { alert(e.message); }
+      refreshApprovals();
+    };
+  });
+}
+
+async function refreshApprovals() {
+  try {
+    const query = "?status=pending&root_id=" + encodeURIComponent(ROOT);
+    renderApprovals((await api("/api/approvals" + query)).approvals || []);
+  } catch (e) { $("approvals").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
 function render(data) {
   $("root").textContent = data.id;
   conversationHasImages = data.turns.some((t) => Array.isArray(t.uploads) && t.uploads.length > 0);
@@ -398,6 +460,7 @@ function render(data) {
 }
 
 async function refresh() {
+  refreshApprovals();
   try { render(await api("/api/tasks/" + encodeURIComponent(ROOT) + "/thread")); }
   catch (e) { $("turns").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }

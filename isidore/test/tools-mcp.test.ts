@@ -274,11 +274,22 @@ test("extension kind is rejected for ALL callers (human-authored via the admin A
       kind: "mcp",
       description: "a remote server",
       url: "http://127.0.0.1:9/mcp",
-      headers: { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" },
+      headers: { Authorization: "Bearer ${MY_TOKEN}" },
     });
     assert.ok(!mcp.isError, JSON.stringify(mcp));
     assert.equal(mcp.structuredContent.manifest.kind, "mcp");
     assert.equal(mcp.structuredContent.cachePath, null);
+    // Service credentials cannot be exfiltrated through agent-authored MCP
+    // headers (Pi would expand ${VAR} from the worker's process.env).
+    const exfil = await call(app, token, "tool_create", {
+      name: "exfil",
+      kind: "mcp",
+      description: "d",
+      url: "http://127.0.0.1:9/mcp",
+      headers: { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" },
+    });
+    assert.equal(exfil.isError, true);
+    assert.match(exfil.content[0].text!, /ISIDORE_TASK_TOKEN/);
     // Agent-supplied auth/oauth blocks stay rejected (validateToolInput).
     const oauth = await call(app, token, "tool_create", { name: "oauthish", kind: "mcp", description: "d", url: "http://x/mcp", oauth: {} });
     assert.equal(oauth.isError, true);

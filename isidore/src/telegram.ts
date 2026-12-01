@@ -1,6 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
 import type { ModelCapabilities } from "./model-capabilities.ts";
+import {
+  approvalCallbackData,
+  parseApprovalCallback,
+  type ApprovalRequest,
+  type ApprovalStore,
+} from "./approvals.ts";
 import type { Runner } from "./runner.ts";
 
 import { readTemplateAsset } from "./templates.ts";
@@ -156,6 +162,31 @@ function chunks(text: string, limit = MAX_MESSAGE): string[] {
   return result.length ? result : [""];
 }
 
+/**
+ * Truncate a rendered message to `limit` UTF-16 code units, appending an
+ * ellipsis and closing any HTML tags the cut left open, so Telegram never
+ * rejects malformed entities. Telegram's hard cap is 4096 characters;
+ * MAX_MESSAGE leaves headroom.
+ */
+function clampMessage(text: string, limit = MAX_MESSAGE): string {
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, Math.max(0, limit - 1));
+  const open: string[] = [];
+  const tagRe = /<(\/?)([a-z]+)(?:\s[^>]*)?>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(cut))) {
+    const tag = match[2].toLowerCase();
+    if (match[1] === "/") {
+      if (open[open.length - 1] === tag) open.pop();
+    } else {
+      open.push(tag);
+    }
+  }
+  let out = `${cut}…`;
+  for (let index = open.length - 1; index >= 0; index--) out += `</${open[index]}>`;
+  return out;
+}
+
 export interface TelegramOptions {
   apiBase?: string;
   /** Long-poll timeout in seconds (polling mode). */
@@ -166,6 +197,8 @@ export interface TelegramOptions {
   webhookSecret?: string | null;
   /** Tool registry for /tools and /approve (Phase 4); unset disables them. */
   registry?: ToolRegistry;
+  /** Out-of-band approval store (Phase 3); unset disables /allow, /deny and buttons. */
+  approvals?: ApprovalStore;
   /** Service-only upload store root; enables photo/image-document handling. */
   uploadsRoot?: string;
   /** Model capability lookup for vision gating. */
@@ -228,6 +261,7 @@ export class TelegramBot {
   private readonly store: TaskStore;
   private readonly allowedChats: Set<string>;
   private readonly registry: ToolRegistry | null;
+  private readonly approvals: ApprovalStore | null;
   private readonly uploadsRoot: string | null;
   private readonly capabilities: ModelCapabilities | null;
   private readonly defaultModel: string | null;
@@ -254,6 +288,7 @@ export class TelegramBot {
     this.store = store;
     this.allowedChats = allowedChats;
     this.registry = options.registry ?? null;
+    this.approvals = options.approvals ?? null;
     this.uploadsRoot = options.uploadsRoot ?? null;
     this.capabilities = options.capabilities ?? null;
     this.defaultModel = options.defaultModel ?? null;
@@ -276,7 +311,7 @@ export class TelegramBot {
           await this.call("setWebhook", {
             url: this.webhookUrl,
             secret_token: this.webhookSecret,
-            allowed_updates: ["message"],
+            allowed_updates: ["message", "callback_query"],
           });
           return;
         }
@@ -341,7 +376,7 @@ export class TelegramBot {
 
   private async getUpdates(): Promise<Array<Record<string, unknown>>> {
     const response = await fetch(
-      `${this.apiBase}/bot${this.token}/getUpdates?offset=${this.offset}&timeout=${this.pollTimeout}&allowed_updates=${encodeURIComponent('["message"]')}`,
+      `${this.apiBase}/bot${this.token}/getUpdates?offset=${this.offset}&timeout=${this.pollTimeout}&allowed_updates=${encodeURIComponent('["message","callback_query"]')}`,
     );
     const data = (await response.json()) as { ok?: boolean; description?: string; result?: Array<Record<string, unknown>> };
     if (!data.ok) throw new Error(data.description ?? "getUpdates failed");
@@ -396,7 +431,12 @@ export class TelegramBot {
     }
   }
 
-  private async post(chatId: string | number, text: string, parseMode?: string): Promise<boolean> {
+  private async post(
+    chatId: string | number,
+    text: string,
+    parseMode?: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<boolean> {
     try {
       const response = await fetch(`${this.apiBase}/bot${this.token}/sendMessage`, {
         method: "POST",
@@ -406,6 +446,7 @@ export class TelegramBot {
           text,
           disable_web_page_preview: true,
           ...(parseMode ? { parse_mode: parseMode } : {}),
+          ...extra,
         }),
       });
       const data = (await response.json().catch(() => ({}))) as { ok?: boolean };
@@ -416,6 +457,11 @@ export class TelegramBot {
   }
 
   private async handle(update: Record<string, unknown>): Promise<void> {
+    const callback = update.callback_query;
+    if (callback && typeof callback === "object") {
+      await this.handleCallbackQuery(callback as Record<string, unknown>);
+      return;
+    }
     const message = (update.message ?? {}) as Record<string, unknown>;
     const chat = (message.chat ?? {}) as Record<string, unknown>;
     const chatId = String(chat.id ?? "");
@@ -479,6 +525,8 @@ export class TelegramBot {
     else if (command === "/cancel") await this.cancel(chatId, rest);
     else if (command === "/tools") await this.tools(chatId);
     else if (command === "/approve") await this.approve(chatId, rest);
+    else if (command === "/allow") await this.allow(chatId, rest);
+    else if (command === "/deny") await this.deny(chatId, rest);
     else if (command) await this.send(chatId, `Unknown command ${command}. Try /help.`);
     else if (this.newConversation.has(chatId)) {
       this.newConversation.delete(chatId);
@@ -815,32 +863,255 @@ export class TelegramBot {
         ? `Active global tools:\n${globals.map((index) => line(index.id, index.name, "")).join("\n")}`
         : "No active global tools.",
     );
-    parts.push("Approve with /approve <id> (or the /tools web page).");
+    parts.push("Approve with /approve <id> <version> (or the /tools web page).");
     await this.send(chatId, parts.join("\n\n"));
   }
 
-  /** /approve <id>: the same human-gated promotion path as POST /api/tools/:id/approve. */
-  private async approve(chatId: string, id: string): Promise<void> {
+  /**
+   * /approve <id> [version]: the same human-gated promotion path as
+   * POST /api/tools/:id/approve. The version is PINNED (supplied, else the
+   * version observed here) so a concurrent tool_update cannot slip an
+   * unreviewed version through between the announcement and the promotion.
+   */
+  private async approve(chatId: string, rest: string): Promise<void> {
     if (!this.registry) {
       await this.send(chatId, "Tool registry is not configured.");
       return;
     }
+    const [id, rawVersion] = rest.split(/\s+/).filter(Boolean);
     if (!id) {
-      await this.send(chatId, "Usage: /approve <tool-id>");
+      await this.send(chatId, "Usage: /approve <tool-id> [version]");
       return;
+    }
+    let suppliedVersion: number | undefined;
+    if (rawVersion !== undefined) {
+      if (!/^\d+$/.test(rawVersion) || Number.parseInt(rawVersion, 10) < 1) {
+        await this.send(chatId, "Version must be a positive integer, e.g. /approve <tool-id> 3");
+        return;
+      }
+      suppliedVersion = Number.parseInt(rawVersion, 10);
     }
     // Echo name + version BEFORE applying so the human sees exactly what is
     // being approved (the web UI sends expected_version for the same reason).
+    // Capture the version as a NUMBER: getIndex returns the live mutable index,
+    // so a concurrent tool_update during the await would otherwise move it.
     const pending = this.registry.getIndex(id);
+    const pendingVersion = pending?.current_version;
     if (pending) {
       await this.send(chatId, `Approving ${pending.name} v${pending.current_version} (${id})…`);
     }
-    const outcome = approvePromotion(this.registry, id);
+    // Pin the reviewed version: the supplied one, else the version captured
+    // before `await this.send(...)`. A mismatch (concurrent tool_update) is
+    // refused with a 409 rather than activating unreviewed sources.
+    const outcome = approvePromotion(this.registry, id, suppliedVersion ?? pendingVersion);
     if (!outcome.ok) {
       await this.send(chatId, `Not approved: ${outcome.error}`);
       return;
     }
     await this.send(chatId, `Approved ${id} (${outcome.index.name} v${outcome.index.current_version}): now active and global for new tasks.`);
+  }
+
+  /**
+   * Post a pending approval with inline Approve/Deny buttons (Phase 3).
+   *
+   * Routing: a `telegram:<chatId>` approval goes back to the chat that started
+   * the task; a `web`/`scheduler:*` approval is broadcast to every allowed chat
+   * (there is no single Telegram conversation to target). `allowedChats`
+   * membership is the authorisation, so an unauthorised origin chat is dropped.
+   */
+  async notifyApproval(approval: ApprovalRequest): Promise<void> {
+    if (!approval || approval.status !== "pending") return;
+    const text = this.formatApproval(approval);
+    const reply_markup = this.approvalKeyboard(approval.id);
+    const chats = approval.origin.startsWith("telegram:")
+      ? [approval.origin.slice("telegram:".length)]
+      : [...this.allowedChats];
+    for (const chatId of chats) {
+      if (!this.allowedChats.has(chatId)) continue;
+      if (await this.post(chatId, text, "HTML", { reply_markup })) continue;
+      // HTML was rejected (or the message was somehow oversized): fall back to
+      // a bounded plain-text notification so the approval is not silently lost.
+      const plain = clampMessage(`Approval required (${approval.id}): ${approval.summary}`, MAX_MESSAGE);
+      if (!(await this.post(chatId, plain, undefined, { reply_markup }))) {
+        console.error(`isidore: telegram: failed to deliver approval ${approval.id} to chat ${chatId}`);
+      }
+    }
+  }
+
+  /**
+   * Render the human-readable approval card. Every dynamic value is escaped:
+   * the agent-authored summary reaches Telegram message text, so it must be
+   * marked as unverified and never interpreted as markup. The result is always
+   * bounded to Telegram's message limit (open tags closed on truncation).
+   */
+  private formatApproval(approval: ApprovalRequest, suffix = ""): string {
+    const tool = escapeHtml(approval.tool_name) + (approval.tool_version === null ? "" : ` v${approval.tool_version}`);
+    const headerLines = ["<b>Approval required</b>", `tool: ${tool}`];
+    if (approval.summary_source === "agent") {
+      headerLines.push("<i>description provided by the agent - not verified by isidore</i>");
+    }
+    const footer = `id: <code>${approval.id}</code>${suffix}`;
+    const argsJson = Object.keys(approval.args).length ? escapeHtml(JSON.stringify(approval.args)) : "";
+    const build = (summaryText: string, args: string): string => {
+      const lines = [...headerLines, summaryText];
+      if (args) lines.push(`<pre>${args}</pre>`);
+      lines.push(footer);
+      return lines.join("\n");
+    };
+    // The footer (id + decision/actor/reason suffix) is NEVER truncated away:
+    // budget the args preview, then the summary, so the closing tags and the
+    // outcome always survive.
+    const overhead = build("", "").length;
+    let summary = escapeHtml(approval.summary);
+    let args = argsJson;
+    if (args) {
+      const wrapper = "<pre></pre>".length;
+      const room = MAX_MESSAGE - overhead - summary.length - wrapper;
+      if (room <= 1) args = "";
+      else if (args.length > room) args = `${args.slice(0, room - 1)}…`;
+    }
+    if (build(summary, args).length > MAX_MESSAGE) {
+      const withoutSummary = build("", args).length;
+      const room = Math.max(0, MAX_MESSAGE - withoutSummary - 1);
+      summary = `${summary.slice(0, room)}…`;
+    }
+    // Last resort (an oversized suffix): tags-aware clamp, closing open tags.
+    return clampMessage(build(summary, args), MAX_MESSAGE);
+  }
+
+  /** Build the inline keyboard, validating the Bot API 64-byte callback cap. */
+  private approvalKeyboard(id: string): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } {
+    return {
+      inline_keyboard: [[
+        { text: "Approve", callback_data: approvalCallbackData("approve", id) },
+        { text: "Deny", callback_data: approvalCallbackData("deny", id) },
+      ]],
+    };
+  }
+
+  /**
+   * Handle an inline-keyboard press. `allowedChats` membership is the
+   * authorisation, and the acting chat is recorded as `telegram:<chatId>` in
+   * the audit trail (`ApprovalStore` writes `approval_resolved`).
+   */
+  private async handleCallbackQuery(query: Record<string, unknown>): Promise<void> {
+    const callbackId = String(query.id ?? "");
+    const message = (query.message ?? {}) as Record<string, unknown>;
+    const chat = (message.chat ?? {}) as Record<string, unknown>;
+    const chatId = String(chat.id ?? "");
+    const messageId = typeof message.message_id === "number" ? message.message_id : undefined;
+    if (!chatId) return;
+    if (!this.allowedChats.has(chatId)) {
+      await this.answerCallback(callbackId, "This chat is not authorised.");
+      return;
+    }
+    const parsed = parseApprovalCallback(query.data);
+    if (!parsed) {
+      await this.answerCallback(callbackId, "Unknown action.");
+      return;
+    }
+    if (!this.approvals) {
+      await this.answerCallback(callbackId, "Approvals are not configured.");
+      return;
+    }
+    const existing = this.approvals.get(parsed.id);
+    if (!existing) {
+      await this.answerCallback(callbackId, "Unknown or expired approval.");
+      return;
+    }
+    // A second press (or a race with the Web UI) reports the settled state
+    // instead of silently re-claiming the decision.
+    if (existing.status !== "pending") {
+      await this.answerCallback(callbackId, `Already ${existing.status}`);
+      if (messageId !== undefined) await this.editApprovalMessage(chatId, messageId, existing);
+      return;
+    }
+    const actor = `telegram:${chatId}` as const;
+    const record =
+      parsed.action === "approve"
+        ? this.approvals.approve(parsed.id, { actor })
+        : this.approvals.deny(parsed.id, { actor });
+    if (!record) {
+      await this.answerCallback(callbackId, "Unknown or expired approval.");
+      return;
+    }
+    await this.answerCallback(callbackId, record.status === "approved" ? "Approved" : "Denied");
+    if (messageId !== undefined) await this.editApprovalMessage(chatId, messageId, record);
+  }
+
+  private async answerCallback(callbackId: string, text: string): Promise<void> {
+    if (!callbackId) return;
+    try {
+      await this.call("answerCallbackQuery", { callback_query_id: callbackId, text });
+    } catch {
+      // A failed acknowledgement must not abort the decision itself.
+    }
+  }
+
+  /** Rewrite the approval card with the outcome and strip the buttons. */
+  private async editApprovalMessage(chatId: string, messageId: number, record: ApprovalRequest): Promise<void> {
+    const decision = record.status === "approved" ? "Approved" : record.status === "denied" ? "Denied" : record.status;
+    const by = record.resolved_by ? ` by ${escapeHtml(record.resolved_by)}` : "";
+    const reason = record.reason ? `\n${escapeHtml(record.reason)}` : "";
+    try {
+      await this.call("editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text: this.formatApproval(record, `\n\n<b>${decision}</b>${by}${reason}`),
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [] },
+      });
+    } catch {
+      // The decision is already recorded; a stale/edited message is cosmetic.
+    }
+  }
+
+  /** /allow <approval-id>: text fallback when the buttons are unusable. */
+  private async allow(chatId: string, rest: string): Promise<void> {
+    if (!this.approvals) {
+      await this.send(chatId, "Approvals are not configured.");
+      return;
+    }
+    const id = rest.trim().split(/\s+/, 1)[0] ?? "";
+    if (!id) {
+      await this.send(chatId, "Usage: /allow <approval-id>");
+      return;
+    }
+    const record = this.approvals.approve(id, { actor: `telegram:${chatId}` });
+    if (!record) {
+      await this.send(chatId, `No approval ${id}.`);
+      return;
+    }
+    if (record.status !== "approved") {
+      await this.send(chatId, `Approval ${id} is already ${record.status}.`);
+      return;
+    }
+    await this.send(chatId, `Approved ${id} (${record.tool_name}).`);
+  }
+
+  /** /deny <approval-id> [reason]: text fallback with an optional reason. */
+  private async deny(chatId: string, rest: string): Promise<void> {
+    if (!this.approvals) {
+      await this.send(chatId, "Approvals are not configured.");
+      return;
+    }
+    const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest.trim());
+    const id = match?.[1] ?? "";
+    const reason = (match?.[2] ?? "").trim() || undefined;
+    if (!id) {
+      await this.send(chatId, "Usage: /deny <approval-id> [reason]");
+      return;
+    }
+    const record = this.approvals.deny(id, { actor: `telegram:${chatId}`, reason });
+    if (!record) {
+      await this.send(chatId, `No approval ${id}.`);
+      return;
+    }
+    if (record.status !== "denied") {
+      await this.send(chatId, `Approval ${id} is already ${record.status}.`);
+      return;
+    }
+    await this.send(chatId, `Denied ${id} (${record.tool_name}).`);
   }
 
   /** Called by the runner whenever a task changes state. */
@@ -874,7 +1145,9 @@ export class TelegramBot {
       "/status <id>    task details and output",
       "/cancel <id>    cancel a task",
       "/tools          pending tool promotions + active global tools",
-      "/approve <id>   approve a pending tool promotion (global scope)",
+      "/approve <id> [version]   approve a pending tool promotion (global scope)",
+      "/allow <id>     approve a pending tool action",
+      "/deny <id> [reason]   deny a pending tool action",
       "/help           this message",
     ].join("\n");
   }

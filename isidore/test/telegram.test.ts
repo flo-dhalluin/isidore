@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import { ApprovalStore, type ApprovalCreateInput } from "../src/approvals.ts";
 import { MAX_UPLOAD_BYTES } from "../src/limits.ts";
 import { ModelCapabilities } from "../src/model-capabilities.ts";
 import { TaskStore, createTask, type Task } from "../src/store.ts";
@@ -90,6 +91,22 @@ const until = async (check: () => boolean): Promise<void> => {
   assert.ok(check(), "condition not reached");
 };
 
+/** Assert every HTML tag is closed and none is left dangling. */
+function assertBalancedTags(text: string): void {
+  const stack: string[] = [];
+  const re = /<(\/?)([a-z]+)(?:\s[^>]*)?>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    const tag = match[2].toLowerCase();
+    if (match[1] === "/") {
+      assert.equal(stack.pop(), tag, `unbalanced </${tag}> in: ${text.slice(0, 200)}`);
+    } else {
+      stack.push(tag);
+    }
+  }
+  assert.deepEqual(stack, [], `unclosed tags: ${stack.join(", ")}`);
+}
+
 test("webhook mode registers the webhook and handles authenticated updates", async () => {
   const api = await fakeApi();
   const { created, runner, store } = stubs();
@@ -145,12 +162,20 @@ test("polling mode clears any webhook, then long-polls", async () => {
 });
 
 async function withBot(
-  run: (ctx: { bot: TelegramBot; store: TaskStore; registry: ToolRegistry; api: Awaited<ReturnType<typeof fakeApi>>; secret: string }) => Promise<void>,
+  run: (ctx: {
+    bot: TelegramBot;
+    store: TaskStore;
+    registry: ToolRegistry;
+    approvals: ApprovalStore;
+    api: Awaited<ReturnType<typeof fakeApi>>;
+    secret: string;
+  }) => Promise<void>,
 ): Promise<void> {
   const api = await fakeApi();
   const dir = mkdtempSync(join(tmpdir(), "isidore-telegram-"));
   const store = new TaskStore(dir, 10_000);
   const registry = new ToolRegistry(join(dir, "tools"), {});
+  const approvals = new ApprovalStore(join(dir, "state"));
   const runner = {
     create: (prompt: string, overrides: Partial<Task> = {}) => {
       const task = createTask(prompt, overrides);
@@ -163,9 +188,10 @@ async function withBot(
     apiBase: api.base,
     webhookUrl: "https://example.com/telegram/webhook",
     registry,
+    approvals,
   });
   try {
-    await run({ bot, store, registry, api, secret: deriveWebhookSecret("123:abc") });
+    await run({ bot, store, registry, approvals, api, secret: deriveWebhookSecret("123:abc") });
   } finally {
     await bot.stop();
     api.server.close();
@@ -310,6 +336,12 @@ test("/start sends the logo with the formatted help caption", async () => {
     assert.match(form, /filename="loutre-tete\.png"/);
     assert.ok(!api.calls.some((c) => c.method === "sendMessage"));
 
+    // handleWebhook is fire-and-forget, so the request is already recorded in
+    // api.calls before the response is parsed. Wait for the first sendLogo to
+    // complete and cache the file_id, otherwise the second /start races the
+    // first upload and re-uploads the file.
+    await until(() => (bot as unknown as { logoFileId: string | null }).logoFileId === "logo-file");
+
     // The uploaded logo's file_id is reused instead of uploading it again.
     bot.handleWebhook(secret, message("/start"));
     await until(() => photos().length === 2);
@@ -431,6 +463,86 @@ test("/tools lists pending promotions + active globals; /approve uses the shared
   });
 });
 
+test("/approve pins the reviewed version: a tool_update during the announcement is refused", async () => {
+  await withBot(async ({ bot, registry, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const pending = registry.create(toolInput("racetool"), { scope: "global", rootId: "t_a", taskId: "t_a", origin: "task" });
+    registry.requestPromotion(pending.id, "race");
+    assert.equal(registry.getIndex(pending.id)?.current_version, 1);
+
+    // Interpose on the announcement send: simulate a concurrent tool_update
+    // landing in the TOCTOU window before approvePromotion runs.
+    const realPost = (bot as unknown as { post: (...args: unknown[]) => Promise<boolean> }).post.bind(bot);
+    let bumped = false;
+    (bot as unknown as { post: (...args: unknown[]) => Promise<boolean> }).post = async (...args: unknown[]) => {
+      const result = await realPost(...args);
+      if (!bumped && String(args[1] ?? "").includes("Approving")) {
+        bumped = true;
+        registry.update(pending.id, toolInput("racetool"));
+      }
+      return result;
+    };
+
+    bot.handleWebhook(secret, message(`/approve ${pending.id}`));
+    await until(() => sent().length >= 2);
+    assert.match(sent()[1].body.text, /Not approved.*now at version 2/);
+    // The unreviewed version must NOT have been activated.
+    assert.equal(registry.getIndex(pending.id)?.status, "pending_approval");
+    assert.equal(registry.getIndex(pending.id)?.current_version, 2);
+  });
+});
+
+test("/approve accepts an explicit version and rejects a stale one", async () => {
+  await withBot(async ({ bot, registry, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const pending = registry.create(toolInput("versiontool"), { scope: "global", rootId: "t_a", taskId: "t_a", origin: "task" });
+    registry.requestPromotion(pending.id, "v");
+    // Bump the pending tool to v2 while it is still awaiting review.
+    registry.update(pending.id, toolInput("versiontool"));
+    assert.equal(registry.getIndex(pending.id)?.current_version, 2);
+    // Pinning the reviewed v1 is refused (409 mismatch via approvePromotion).
+    bot.handleWebhook(secret, message(`/approve ${pending.id} 1`));
+    await until(() => sent().length >= 2);
+    assert.match(sent()[1].body.text, /Not approved.*reviewed version 1/);
+    assert.equal(registry.getIndex(pending.id)?.status, "pending_approval");
+    // Pinning the current v2 succeeds.
+    bot.handleWebhook(secret, message(`/approve ${pending.id} 2`));
+    await until(() => sent().length >= 4);
+    assert.match(sent()[3].body.text, new RegExp(`Approved ${pending.id}`));
+    assert.equal(registry.getIndex(pending.id)?.status, "active");
+  });
+});
+
+test("approval messages stay within Telegram's 4096-character limit with valid HTML", async () => {
+  await withBot(async ({ bot, approvals, api }) => {
+    const approval = makeApproval(approvals, {
+      summary: "&".repeat(500),
+      args: { blob: "<&>".repeat(1400) },
+    });
+    // notifyApproval: the HTML body must fit and balance.
+    await bot.notifyApproval(approval);
+    const sent = api.calls.filter((c) => c.method === "sendMessage");
+    assert.equal(sent.length, 1);
+    const text = sent[0].body.text as string;
+    assert.ok(text.length <= 4096, `notify message is ${text.length} chars`);
+    assert.match(text, /<\/pre>/);
+    assertBalancedTags(text);
+
+    // editApprovalMessage with a long denial reason.
+    const denied = approvals.deny(approval.id, { actor: "telegram:42", reason: "x&".repeat(1000) })!;
+    await (bot as unknown as { editApprovalMessage: (chatId: string, messageId: number, record: unknown) => Promise<void> }).editApprovalMessage(
+      "42",
+      55,
+      denied,
+    );
+    const edited = api.calls.filter((c) => c.method === "editMessageText").at(-1)!;
+    const editText = edited.body.text as string;
+    assert.ok(editText.length <= 4096, `edit message is ${editText.length} chars`);
+    assert.match(editText, /<b>Denied<\/b>/);
+    assertBalancedTags(editText);
+  });
+});
+
 test("/tools and /approve are gated to allowed chats", async () => {
   await withBot(async ({ bot, registry, api, secret }) => {
     const sent = () => api.calls.filter((c) => c.method === "sendMessage");
@@ -447,6 +559,153 @@ test("/tools and /approve are gated to allowed chats", async () => {
     bot.handleWebhook(secret, message("/tools"));
     await until(() => sent().length === 1);
     assert.ok(sent()[0].body.text.includes(pending.id));
+  });
+});
+
+let cbSeq = 0;
+const callbackQuery = (data: string, chatId: number | string = 42, messageId = 55) => ({
+  update_id: updateId++,
+  callback_query: {
+    id: `cb-${++cbSeq}`,
+    from: { id: 7, is_bot: false },
+    message: { message_id: messageId, chat: { id: chatId } },
+    data,
+  },
+});
+
+function makeApproval(approvals: ApprovalStore, overrides: Partial<ApprovalCreateInput> = {}) {
+  return approvals.create({
+    task_id: "t_aaaaaaaaaaaa",
+    root_id: "t_aaaaaaaaaaaa",
+    origin: "telegram:42",
+    tool_id: "tl_calendar",
+    tool_name: "calendar_create_event",
+    tool_version: 3,
+    summary: "Create event 'Dentist' on 2026-11-25 14:00",
+    summary_source: "service",
+    args: { title: "Dentist" },
+    ...overrides,
+  });
+}
+
+test("webhook registration subscribes to callback_query as well as message", async () => {
+  const api = await fakeApi();
+  const { runner, store } = stubs();
+  const bot = new TelegramBot("123:abc", runner, store, new Set(["42"]), {
+    apiBase: api.base,
+    webhookUrl: "https://example.com/telegram/webhook",
+  });
+  try {
+    await bot.run();
+    assert.deepEqual(api.calls[0].body.allowed_updates, ["message", "callback_query"]);
+  } finally {
+    await bot.stop();
+    api.server.close();
+  }
+});
+
+test("approvals post inline buttons and a callback_query resolves them as telegram:<chatId>", async () => {
+  await withBot(async ({ bot, approvals, api, secret }) => {
+    const approval = makeApproval(approvals);
+    await bot.notifyApproval(approval);
+
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    assert.equal(sent().length, 1);
+    assert.equal(String(sent()[0].body.chat_id), "42");
+    assert.equal(sent()[0].body.parse_mode, "HTML");
+    assert.match(sent()[0].body.text, /calendar_create_event v3/);
+    assert.match(sent()[0].body.text, /Create event/);
+    assert.ok(sent()[0].body.text.includes(approval.id));
+    const buttons = sent()[0].body.reply_markup.inline_keyboard[0];
+    assert.equal(buttons[0].text, "Approve");
+    assert.equal(buttons[0].callback_data, `approve_req:${approval.id}`);
+    assert.equal(buttons[1].callback_data, `deny_req:${approval.id}`);
+    for (const button of buttons) assert.ok(Buffer.byteLength(button.callback_data, "utf8") <= 64);
+
+    // Press Approve.
+    const query = callbackQuery(`approve_req:${approval.id}`);
+    bot.handleWebhook(secret, query);
+    await until(() => approvals.get(approval.id)?.status === "approved");
+    assert.equal(approvals.get(approval.id)?.resolved_by, "telegram:42");
+
+    await until(() => api.calls.some((c) => c.method === "answerCallbackQuery"));
+    const answer = api.calls.find((c) => c.method === "answerCallbackQuery")!;
+    assert.equal(answer.body.callback_query_id, query.callback_query.id);
+    assert.equal(answer.body.text, "Approved");
+
+    await until(() => api.calls.some((c) => c.method === "editMessageText"));
+    const edit = api.calls.find((c) => c.method === "editMessageText")!;
+    assert.equal(edit.body.message_id, 55);
+    assert.match(edit.body.text, /Approved/);
+    assert.match(edit.body.text, /telegram:42/);
+    assert.deepEqual(edit.body.reply_markup, { inline_keyboard: [] });
+
+    // A second press on the now-settled approval reports the state without changing it.
+    bot.handleWebhook(secret, callbackQuery(`approve_req:${approval.id}`));
+    await until(() => api.calls.filter((c) => c.method === "answerCallbackQuery").length === 2);
+    assert.match(api.calls.filter((c) => c.method === "answerCallbackQuery")[1].body.text, /already approved/i);
+    assert.equal(approvals.get(approval.id)?.status, "approved");
+  });
+});
+
+test("callback_query from a disallowed chat is refused and never resolves the approval", async () => {
+  await withBot(async ({ bot, approvals, api, secret }) => {
+    const approval = makeApproval(approvals);
+    bot.handleWebhook(secret, callbackQuery(`deny_req:${approval.id}`, 9));
+    await until(() => api.calls.some((c) => c.method === "answerCallbackQuery"));
+    assert.equal(approvals.get(approval.id)?.status, "pending");
+    assert.match(api.calls.find((c) => c.method === "answerCallbackQuery")!.body.text, /not authorised/i);
+
+    // The allowed chat can deny.
+    const query = callbackQuery(`deny_req:${approval.id}`);
+    bot.handleWebhook(secret, query);
+    await until(() => approvals.get(approval.id)?.status === "denied");
+    assert.equal(approvals.get(approval.id)?.resolved_by, "telegram:42");
+    await until(() => api.calls.filter((c) => c.method === "answerCallbackQuery").length === 2);
+    assert.equal(api.calls.filter((c) => c.method === "answerCallbackQuery").at(-1)!.body.text, "Denied");
+
+    // Unknown callback data is answered, never acted on.
+    bot.handleWebhook(secret, callbackQuery("garbage"));
+    await until(() => api.calls.filter((c) => c.method === "answerCallbackQuery").length === 3);
+    assert.match(api.calls.filter((c) => c.method === "answerCallbackQuery").at(-1)!.body.text, /unknown action/i);
+  });
+});
+
+test("/allow and /deny are text fallbacks for the approval buttons", async () => {
+  await withBot(async ({ bot, approvals, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const a1 = makeApproval(approvals);
+    bot.handleWebhook(secret, message(`/allow ${a1.id}`));
+    await until(() => approvals.get(a1.id)?.status === "approved");
+    assert.equal(approvals.get(a1.id)?.resolved_by, "telegram:42");
+
+    const a2 = makeApproval(approvals);
+    bot.handleWebhook(secret, message(`/deny ${a2.id} not this time`));
+    await until(() => approvals.get(a2.id)?.status === "denied");
+    assert.equal(approvals.get(a2.id)?.reason, "not this time");
+    assert.equal(approvals.get(a2.id)?.resolved_by, "telegram:42");
+
+    bot.handleWebhook(secret, message("/allow"));
+    await until(() => sent().some((c) => /Usage: \/allow/.test(c.body.text)));
+    bot.handleWebhook(secret, message("/deny"));
+    await until(() => sent().some((c) => /Usage: \/deny/.test(c.body.text)));
+    bot.handleWebhook(secret, message("/allow deadbeefdead"));
+    await until(() => sent().some((c) => /No approval deadbeefdead/.test(c.body.text)));
+  });
+});
+
+test("web-origin approvals broadcast to allowed chats and mark agent summaries unverified", async () => {
+  await withBot(async ({ bot, approvals, api }) => {
+    const approval = makeApproval(approvals, {
+      origin: "web",
+      summary: "Open a PR with a small docs fix",
+      summary_source: "agent",
+    });
+    await bot.notifyApproval(approval);
+    const sent = api.calls.filter((c) => c.method === "sendMessage");
+    assert.equal(sent.length, 1);
+    assert.equal(String(sent[0].body.chat_id), "42");
+    assert.match(sent[0].body.text, /not verified by isidore/);
   });
 });
 

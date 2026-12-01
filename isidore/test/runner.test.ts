@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { CredentialStore } from "../src/credentials.ts";
 import { Runner, buildSandboxArgs, buildWorkerRequest, prepareAgentDir, summariseEvent } from "../src/runner.ts";
 import { TaskStore, createTask } from "../src/store.ts";
 import { TokenRegistry } from "../src/tokens.ts";
@@ -623,7 +624,7 @@ test("mints a task token while running and revokes it at finalise", async () => 
   try {
     const store = new TaskStore(join(dir, "tasks"));
     const tokens = new TokenRegistry();
-    const script = fakeWorker(dir, "cat >/dev/null\nenv > env-dump.txt\nsleep 0.3\n");
+    const script = fakeWorker(dir, "cat > request.json\nenv > env-dump.txt\nsleep 0.3\n");
     const runner = new Runner({
       store,
       workspaceRoot: join(dir, "ws"),
@@ -643,18 +644,24 @@ test("mints a task token while running and revokes it at finalise", async () => 
       },
     });
     const task = runner.create("token", { origin: "telegram" });
-    const dumpPath = join(runner.workspaceFor(task), "env-dump.txt");
+    const workspace = runner.workspaceFor(task);
+    const dumpPath = join(workspace, "env-dump.txt");
+    const requestPath = join(workspace, "request.json");
     // While the worker runs, its token resolves to the conversation scope.
     let dump = "";
     for (let i = 0; i < 200 && !dump; i++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
-      if (existsSync(dumpPath)) dump = readFileSync(dumpPath, "utf8");
+      if (existsSync(dumpPath) && existsSync(requestPath)) dump = readFileSync(dumpPath, "utf8");
     }
     assert.ok(dump, "worker never dumped its env");
-    const match = dump.match(/^ISIDORE_TASK_TOKEN=([0-9a-f]{64})$/m);
-    assert.ok(match, "ISIDORE_TASK_TOKEN missing from worker env");
-    assert.deepEqual(tokens.resolve(match![1]), { taskId: task.id, rootId: task.id, origin: "telegram" });
-    assert.match(dump, /^ISIDORE_TASK_ORIGIN=telegram$/m);
+    // The task token/origin travel via stdin, NOT the exec env: a bash child or
+    // an agent-authored MCP header must never be able to read them.
+    assert.ok(!/^ISIDORE_TASK_TOKEN=/m.test(dump), "task token must not be in the worker env");
+    assert.ok(!/^ISIDORE_TASK_ORIGIN=/m.test(dump), "task origin must not be in the worker env");
+    const request = JSON.parse(readFileSync(requestPath, "utf8")) as { taskToken?: string; taskOrigin?: string };
+    assert.match(request.taskToken ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(request.taskOrigin, "telegram");
+    assert.deepEqual(tokens.resolve(request.taskToken!), { taskId: task.id, rootId: task.id, origin: "telegram" });
     // Service credentials never reach the worker.
     assert.ok(!dump.includes("svc-secret"));
     assert.ok(!dump.includes("sched-secret"));
@@ -663,7 +670,7 @@ test("mints a task token while running and revokes it at finalise", async () => 
     await waitDone(store, task.id);
     assert.equal(task.status, "succeeded");
     // Revoked once the task finalises.
-    assert.equal(tokens.resolve(match![1]), undefined);
+    assert.equal(tokens.resolve(request.taskToken!), undefined);
     await runner.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -806,7 +813,7 @@ test("real launcher: task token reaches the worker, service env does not", async
   try {
     const store = new TaskStore(join(dir, "tasks"));
     const tokens = new TokenRegistry();
-    const script = fakeWorker(dir, "cat >/dev/null\nenv > env-dump.txt\ntr '\\0' '\\n' < /proc/self/environ > proc-dump.txt\n");
+    const script = fakeWorker(dir, "cat > request.json\nenv > env-dump.txt\ntr '\\0' '\\n' < /proc/self/environ > proc-dump.txt\n");
     const runner = new Runner({
       store,
       workspaceRoot: join(dir, "ws"),
@@ -824,20 +831,25 @@ test("real launcher: task token reaches the worker, service env does not", async
     const task = runner.create("env");
     await waitDone(store, task.id, 15000);
     assert.equal(task.status, "succeeded", task.error ?? "");
-    const dump = readFileSync(join(runner.workspaceFor(task), "env-dump.txt"), "utf8");
-    const match = dump.match(/^ISIDORE_TASK_TOKEN=([0-9a-f]{64})$/m);
-    assert.ok(match, "task token missing under the launcher");
-    assert.match(dump, /^ISIDORE_TASK_ORIGIN=web$/m);
+    const workspace = runner.workspaceFor(task);
+    const dump = readFileSync(join(workspace, "env-dump.txt"), "utf8");
+    // The task token/origin never enter the exec env; they arrive via stdin.
+    assert.ok(!/^ISIDORE_TASK_TOKEN=/m.test(dump), "task token must not be in the worker env");
+    assert.ok(!/^ISIDORE_TASK_ORIGIN=/m.test(dump));
+    const request = JSON.parse(readFileSync(join(workspace, "request.json"), "utf8")) as { taskToken?: string; taskOrigin?: string };
+    assert.match(request.taskToken ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(request.taskOrigin, "web");
     assert.ok(!dump.includes("admin-secret"));
     // The key never enters the exec env: it travels via the stdin request, so
     // it is absent from `env` AND from the worker's own /proc/self/environ
     // (which reflects exec-time env and is readable by in-worker tools).
     assert.ok(!dump.includes("OPENROUTER_API_KEY"));
     assert.ok(!dump.includes("sk-or-test"));
-    const procDump = readFileSync(join(runner.workspaceFor(task), "proc-dump.txt"), "utf8");
+    const procDump = readFileSync(join(workspace, "proc-dump.txt"), "utf8");
     assert.ok(!procDump.includes("OPENROUTER_API_KEY"));
     assert.ok(!procDump.includes("sk-or-test"));
-    assert.equal(tokens.resolve(match![1]), undefined);
+    assert.ok(!procDump.includes("ISIDORE_TASK_TOKEN"));
+    assert.equal(tokens.resolve(request.taskToken!), undefined);
     await runner.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1124,6 +1136,242 @@ test("cancel sweeps detached command-tool grandchildren (whole process tree)", {
       }
       await runner.close();
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Phase 1: fail-closed credential-binding resolution ---
+
+/** Registry + store + credential store with one bound conversation command tool. */
+function credentialSetup(): {
+  dir: string;
+  store: TaskStore;
+  registry: ToolRegistry;
+  credentials: CredentialStore;
+  manifest: ReturnType<ToolRegistry["create"]>;
+  runner: Runner;
+} {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  const store = new TaskStore(join(dir, "tasks"));
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const credentials = new CredentialStore(join(dir, "state"));
+  const manifest = registry.create(
+    {
+      name: "syncer",
+      kind: "command",
+      description: "sync",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo synced"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    },
+    { scope: "conversation", rootId: "t_conv", taskId: "t_conv-1", origin: "task" },
+  );
+  credentials.put({ key: "gh", value: "gh-secret-value-123", kind: "secret" });
+  credentials.putBinding({
+    tool_id: manifest.id,
+    version: 1,
+    source_sha256: manifest.provenance.sha256,
+    env: { GITHUB_TOKEN: "gh" },
+    bound_by: "human",
+    bound_at: "2026-01-01T00:00:00.000000+00:00",
+  });
+  const runner = new Runner({
+    store,
+    workspaceRoot: join(dir, "ws"),
+    workerScript: fakeWorker(dir, "cat > request.json\nenv > env-dump.txt\n"),
+    workerBin: "sh",
+    maxWorkers: 1,
+    timeout: null,
+    model: null,
+    mode: "print",
+    unsafeNoSandbox: true,
+    registry,
+    toolCacheRoot: join(dir, "tool-cache"),
+    credentials,
+  });
+  return { dir, store, registry, credentials, manifest, runner };
+}
+
+async function runAndRead(runner: Runner, store: TaskStore): Promise<{ task: ReturnType<typeof createTask>; request: Record<string, unknown> }> {
+  const task = createTask("go", { thread_id: "t_conv" });
+  runner.submit(task);
+  await waitDone(store, task.id);
+  const request = JSON.parse(readFileSync(join(runner.workspaceFor(task), "request.json"), "utf8")) as Record<string, unknown>;
+  return { task, request };
+}
+
+test("resolves a bound credential into the worker request (stdin), never the exec env", async () => {
+  const { dir, store, registry, credentials, manifest, runner } = credentialSetup();
+  try {
+    const { task, request } = await runAndRead(runner, store);
+    assert.equal(task.status, "succeeded");
+    assert.deepEqual(request.toolCredentials, {
+      [manifest.id]: {
+        version: manifest.version,
+        source_sha256: manifest.provenance.sha256,
+        env: { GITHUB_TOKEN: { value: "gh-secret-value-123", kind: "secret" } },
+      },
+    });
+    const envDump = readFileSync(join(runner.workspaceFor(task), "env-dump.txt"), "utf8");
+    assert.ok(!envDump.includes("gh-secret-value-123"));
+    assert.ok(!envDump.includes("GITHUB_TOKEN"));
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_update orphans the binding: v2 runs with no credentials and a stale warning", async () => {
+  const { dir, store, registry, credentials, manifest, runner } = credentialSetup();
+  try {
+    registry.update(manifest.id, {
+      name: "syncer",
+      kind: "command",
+      description: "sync v2",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo synced"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    });
+    const { task, request } = await runAndRead(runner, store);
+    assert.equal(task.status, "succeeded");
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.equal(Object.keys(shipped).length, 0, "stale binding must not ship credentials");
+    assert.ok(task.warnings.some((warning) => warning.includes("credential_binding_stale")), JSON.stringify(task.warnings));
+    assert.ok(
+      credentials.readAudit({ kind: "credential" }).some((entry) => entry.kind === "binding_stale_drop" && entry.tool_id === manifest.id),
+    );
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a source_sha256 mismatch drops the binding fail-closed", async () => {
+  const { dir, store, credentials, manifest, runner } = credentialSetup();
+  try {
+    credentials.putBinding({
+      tool_id: manifest.id,
+      version: 1,
+      source_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+      env: { GITHUB_TOKEN: "gh" },
+      bound_by: "human",
+      bound_at: "2026-01-01T00:00:00.000000+00:00",
+    });
+    const { task, request } = await runAndRead(runner, store);
+    assert.equal(((request.toolCredentials ?? {}) as Record<string, unknown>)[manifest.id], undefined);
+    assert.ok(task.warnings.some((warning) => warning.includes("source hash")));
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a binding referencing a deleted credential drops fail-closed", async () => {
+  const { dir, store, credentials, manifest, runner } = credentialSetup();
+  try {
+    credentials.delete("gh");
+    const { task, request } = await runAndRead(runner, store);
+    assert.equal(((request.toolCredentials ?? {}) as Record<string, unknown>)[manifest.id], undefined);
+    assert.ok(task.warnings.some((warning) => warning.includes("missing credential")));
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rolling current_version back to the bound version restores credentials", async () => {
+  const { dir, store, registry, manifest, runner } = credentialSetup();
+  try {
+    registry.update(manifest.id, {
+      name: "syncer",
+      kind: "command",
+      description: "sync v2",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo synced"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    });
+    assert.equal(registry.setCurrentVersion(manifest.id, 1), true);
+    const { task, request } = await runAndRead(runner, store);
+    assert.deepEqual((request.toolCredentials as Record<string, unknown>)[manifest.id], {
+      version: manifest.version,
+      source_sha256: manifest.provenance.sha256,
+      env: { GITHUB_TOKEN: { value: "gh-secret-value-123", kind: "secret" } },
+    });
+    assert.ok(!task.warnings.some((warning) => warning.includes("credential_binding_stale")));
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a disabled tool is never resolved, so it receives no credentials", async () => {
+  const { dir, store, registry, manifest, runner } = credentialSetup();
+  try {
+    registry.setStatus(manifest.id, "disabled");
+    const { request } = await runAndRead(runner, store);
+    const tools = (request.tools ?? []) as Array<{ manifest: { id: string } }>;
+    assert.ok(!tools.some((tool) => tool.manifest.id === manifest.id));
+    assert.equal(((request.toolCredentials ?? {}) as Record<string, unknown>)[manifest.id], undefined);
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildWorkerRequest omits toolCredentials when empty and includes it when present", () => {
+  const task = createTask("hello");
+  const creds = { tl_x: { version: 1, source_sha256: "abc", env: { TOK: { value: "v", kind: "secret" as const } } } };
+  assert.ok(!("toolCredentials" in buildWorkerRequest(task, null)));
+  assert.deepEqual(buildWorkerRequest(task, null, null, undefined, undefined, creds).toolCredentials, creds);
+  assert.ok(!("toolCredentials" in buildWorkerRequest(task, null, null, undefined, undefined, {})));
+});
+
+test("a worker credential_warning becomes a task warning and an audit entry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const credentials = new CredentialStore(join(dir, "state"));
+    const event = {
+      type: "credential_warning",
+      warning: "credential_leaked_to_workspace",
+      toolId: "tl_deadbeefcafe",
+      toolName: "syncer",
+      toolVersion: 1,
+      envNames: ["GITHUB_TOKEN"],
+      files: ["repo/.git/config"],
+    };
+    const script = fakeWorker(dir, `printf '%s\\n' '${JSON.stringify(event)}'\n`);
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: script,
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      credentials,
+    });
+    const task = createTask("go");
+    runner.submit(task);
+    await waitDone(store, task.id);
+    assert.ok(
+      task.warnings.some((warning) => warning.includes("credential_leaked_to_workspace") && warning.includes("repo/.git/config")),
+      JSON.stringify(task.warnings),
+    );
+    assert.ok(
+      credentials
+        .readAudit({ kind: "credential" })
+        .some(
+          (entry) =>
+            entry.kind === "credential_leaked_to_workspace" &&
+            entry.tool_id === "tl_deadbeefcafe" &&
+            JSON.stringify(entry.credential_keys) === JSON.stringify(["GITHUB_TOKEN"]),
+        ),
+    );
+    await runner.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

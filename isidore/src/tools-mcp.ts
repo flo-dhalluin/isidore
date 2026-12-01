@@ -22,6 +22,7 @@
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { deny, resolveAuth, type Auth } from "./auth.ts";
+import type { CredentialStore } from "./credentials.ts";
 import { removeToolCacheCopies, stageToolCache } from "./tool-cache.ts";
 import type { TaskScope, TokenRegistry } from "./tokens.ts";
 import type { ResolvedTool, ToolIndex, ToolInput, ToolKind, ToolManifest, ToolRegistry, ToolScope } from "./tools.ts";
@@ -33,6 +34,11 @@ export interface ToolsMcpOptions {
   /** Effective admin token (createApp's generated fallback included). */
   adminToken: string;
   toolCacheRoot: string;
+  /**
+   * Optional credential store: when present, tool_remove garbage-collects the
+   * removed tool's orphaned binding (docs/briefs/tool-plan.md §1.2.2).
+   */
+  credentials?: CredentialStore;
 }
 
 type Caller = NonNullable<Auth>;
@@ -53,6 +59,9 @@ const AUTHOR_ARGS: ReadonlySet<string> = new Set([
   "timeout_seconds",
   "scope",
   "exposure",
+  "required_credentials",
+  "requires_approval",
+  "approval_timeout_seconds",
 ]);
 const TOOL_SCOPES: ReadonlySet<string> = new Set(["task", "conversation", "global"]);
 
@@ -103,6 +112,12 @@ function buildInput(args: Record<string, unknown>, current?: ToolManifest): Tool
   };
   const schema = args.input_schema ?? current?.input_schema;
   if (schema !== undefined) input.input_schema = schema as object;
+  const requiredCredentials = args.required_credentials ?? current?.required_credentials;
+  if (requiredCredentials !== undefined) input.required_credentials = requiredCredentials as string[];
+  const requiresApproval = args.requires_approval ?? current?.requires_approval;
+  if (requiresApproval !== undefined) input.requires_approval = requiresApproval as boolean;
+  const approvalTimeout = args.approval_timeout_seconds ?? current?.approval_timeout_seconds;
+  if (approvalTimeout !== undefined) input.approval_timeout_seconds = approvalTimeout as number;
   if (kind === "command") {
     const timeout = args.timeout_seconds ?? current?.command?.timeout_seconds;
     input.command = {
@@ -245,11 +260,29 @@ function toolDisable(registry: ToolRegistry, args: Record<string, unknown>, call
   return { id: index.id, name: index.name, kind: manifest?.kind ?? "command", status: "disabled" };
 }
 
-function toolRemove(registry: ToolRegistry, toolCacheRoot: string, args: Record<string, unknown>, caller: Caller): unknown {
+function toolRemove(opts: ToolsMcpOptions, args: Record<string, unknown>, caller: Caller): unknown {
+  const { registry, toolCacheRoot, credentials } = opts;
   const index = ownedIndex(registry, args.id, caller, true);
   const manifest = registry.get(index.id);
   const kind = manifest?.kind ?? "command";
   registry.remove(index.id);
+  // Garbage-collect an orphaned credential binding: the tool is gone, so the
+  // human grant no longer refers to anything. Without this, the stale binding
+  // keeps the credential pinned (blocking DELETE /api/credentials/:key without
+  // ?force=1) for a tool that can never run again.
+  const binding = credentials?.getBinding(index.id);
+  if (binding && credentials) {
+    credentials.deleteBinding(index.id);
+    credentials.audit({
+      kind: "binding_delete",
+      actor: "system",
+      tool_id: index.id,
+      tool_version: binding.version,
+      source_sha256: binding.source_sha256,
+      credential_keys: Object.values(binding.env),
+      note: "tool_remove garbage collection",
+    });
+  }
   // Sweep cache copies in EVERY conversation: a removed tool must not stay
   // executable anywhere (children may hold pinned copies).
   removeToolCacheCopies(toolCacheRoot, index.id);
@@ -274,6 +307,21 @@ function authorProperties(withScope: boolean): Record<string, unknown> {
     kind: { type: "string", enum: ["mcp", "command"], description: "extension tools are human-authored via the admin API (POST /api/tools), not here" },
     description: { type: "string", description: "What the tool does (shown to the model)" },
     input_schema: { type: "object", description: 'command tools: JSON Schema with type:"object"; no $ref' },
+    required_credentials: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Env vars this tool expects the service to inject (a request, not a grant); a human binds them to stored credentials via the admin API",
+    },
+    requires_approval: {
+      type: "boolean",
+      description:
+        "command tools: ask a human to approve EVERY execution before it runs (enforced in the worker, cannot be bypassed)",
+    },
+    approval_timeout_seconds: {
+      type: "integer",
+      description: "how long the approval gate waits for a human (default 120, max 600)",
+    },
     files: { ...STRING_MAP, description: "command sources: relative path -> text (copied to the read-only tool cache)" },
     argv: { type: "array", items: { type: "string" }, description: 'command argv; "{{param}}" whole-token templates; argv[0] a bare program or cached file' },
     url: { type: "string", description: "mcp tools: http(s) endpoint URL" },
@@ -365,7 +413,7 @@ function callTool(
       payload = toolDisable(registry, assertArgs(rawArgs, new Set(["id"]), ["id"]), caller);
       break;
     case "tool_remove":
-      payload = toolRemove(registry, toolCacheRoot, assertArgs(rawArgs, new Set(["id"]), ["id"]), caller);
+      payload = toolRemove(opts, assertArgs(rawArgs, new Set(["id"]), ["id"]), caller);
       break;
     case "tool_request_promotion":
       payload = toolRequestPromotion(registry, assertArgs(rawArgs, new Set(["id", "reason"]), ["id", "reason"]), caller);

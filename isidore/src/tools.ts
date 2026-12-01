@@ -28,6 +28,9 @@ import {
   MAX_TOOL_FILES,
   MAX_TOOLS_PER_CONVERSATION,
 } from "./limits.ts";
+import { ASKPASS_HELPER_NAME } from "./tool-cache.ts";
+import { validateCredentialEnvName } from "./credentials.ts";
+import { MAX_APPROVAL_TIMEOUT_S } from "./approvals.ts";
 import { newId, utcnow } from "./store.ts";
 
 export type ToolKind = "mcp" | "command" | "extension";
@@ -54,6 +57,21 @@ export interface ToolManifest {
   extension?: { entry: string };
   /** extension sources: relative path -> module text (command sources live in command.files). */
   files?: Record<string, string>;
+  /**
+   * Agent-declarable REQUEST (never a grant): env var names this tool expects
+   * the service to inject. Binding them to stored credentials is a human
+   * action (credentials.ts / credentials-api.ts).
+   */
+  required_credentials?: string[];
+  /**
+   * Declarative approval gate (command tools): registry-extension.ts blocks the
+   * spawn and asks a human BEFORE the command runs. Enforced in the worker, so
+   * the agent cannot bypass it, and the request is built from service-side
+   * manifest data (summary_source: "service").
+   */
+  requires_approval?: boolean;
+  /** How long the gate waits for a human; default 120s, hard cap 600s. */
+  approval_timeout_seconds?: number;
   provenance: { task_id: string | null; root_id: string | null; origin: string; created_at: string; sha256: string };
 }
 
@@ -88,6 +106,12 @@ export interface ToolInput {
   extension?: { entry: string };
   /** extension-only source files (relative path -> text); must include the entry. */
   files?: Record<string, string>;
+  /** Env vars the tool expects the service to inject; binding them is human-only. */
+  required_credentials?: string[];
+  /** Command tools only: ask a human before every execution. */
+  requires_approval?: boolean;
+  /** Command tools only: approval wait budget in seconds (1..600, default 120). */
+  approval_timeout_seconds?: number;
 }
 
 /** Who owns a created tool; provenance is derived from this, never from input. */
@@ -126,7 +150,16 @@ export const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /** Builtin names are reserved even when the corresponding URL is unset. */
-const BUILTIN_NAMES: ReadonlySet<string> = new Set(["browser", "scheduler", "tools", "files", "codemode", "tool_search", "mcp"]);
+const BUILTIN_NAMES: ReadonlySet<string> = new Set([
+  "browser",
+  "scheduler",
+  "tools",
+  "files",
+  "approvals",
+  "codemode",
+  "tool_search",
+  "mcp",
+]);
 
 const NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const TOOL_KINDS: ReadonlySet<string> = new Set(["mcp", "command", "extension"]);
@@ -135,12 +168,59 @@ const TOOL_STATUSES: ReadonlySet<string> = new Set(["active", "disabled", "pendi
 const MCP_EXPOSURES: ReadonlySet<string> = new Set(["direct", "codemode", "deferred"]);
 /** Shell metacharacters (and whitespace) forbidden in a bare program name. */
 const SHELL_METACHARS = /[|&;<>()$`\\"'*?[\]{}!#~=%\s]/;
-const INPUT_KEYS: ReadonlySet<string> = new Set(["name", "kind", "description", "input_schema", "mcp", "command", "extension", "files"]);
+const INPUT_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "kind",
+  "description",
+  "input_schema",
+  "mcp",
+  "command",
+  "extension",
+  "files",
+  "required_credentials",
+  "requires_approval",
+  "approval_timeout_seconds",
+]);
 const MCP_KEYS: ReadonlySet<string> = new Set(["url", "headers", "exposure", "timeout"]);
 /** RFC 7230 token: the only chars legal in an HTTP header name. */
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+/**
+ * Env vars a pi MCP config must never expand for an AGENT-authored server:
+ * the worker's task capability token / origin, scheduler credentials and the
+ * sandbox URLs (which embed service config). Pi's `resolveConfigValue` reads
+ * `process.env`, so a `${VAR}` header would exfiltrate them from the worker.
+ */
+const FORBIDDEN_HEADER_VAR_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const FORBIDDEN_HEADER_VAR_PREFIX_RE = /^(ISIDORE_|SCHEDULER_|PI_SANDBOX_)/;
+const FORBIDDEN_HEADER_VARS: ReadonlySet<string> = new Set(["OPENROUTER_API_KEY"]);
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+const MAX_REQUIRED_CREDENTIALS = 32;
+
+/**
+ * Reject argv tokens that are routes to a persisted or process-visible
+ * credential: userinfo embedded in a URL (git persists it into .git/config)
+ * and git's `http.extraHeader` config flag (visible in the process table).
+ * This is a speed bump for the honest-but-naive tool, not containment — a
+ * hostile tool body ignores argv entirely (see docs/briefs/tool-plan.md).
+ */
+function assertNoCredentialArgv(argv: string[]): void {
+  const urlUserinfo = /https?:\/\/[^/@\s]*[:@]/;
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index];
+    if (urlUserinfo.test(token)) {
+      throw new Error(`command.argv must not embed credentials in a URL: ${token}`);
+    }
+    const isConfigFlag = /^--config(=|$)/i.test(token) || token === "-c" || /^-c[A-Za-z]/.test(token);
+    if (!isConfigFlag) continue;
+    const inline = token.includes("=") ? token.slice(token.indexOf("=") + 1) : "";
+    const next = token === "-c" || /^--config$/i.test(token) ? argv[index + 1] ?? "" : "";
+    if (/http\.extraheader/i.test(`${token} ${inline} ${next}`)) {
+      throw new Error(`command.argv must not set git config http.extraHeader (credentials belong in a human-set binding, not argv): ${token}`);
+    }
+  }
+}
 
 /**
  * Pi's MCP namespace key, verified against the pinned SDK
@@ -195,6 +275,12 @@ function assertSourceFiles(files: unknown, label: string): Record<string, string
   let total = 0;
   for (const [name, content] of Object.entries(record)) {
     assertRelativePath(name, label);
+    // The service writes its GIT_ASKPASS helper at the root of the cache copy;
+    // a tool must not supply a file under that path (it would otherwise
+    // shadow/override the credential helper).
+    if (name === ASKPASS_HELPER_NAME || name.endsWith(`/${ASKPASS_HELPER_NAME}`)) {
+      throw new Error(`${label}[${name}]: "${ASKPASS_HELPER_NAME}" is a reserved service file`);
+    }
     if (typeof content !== "string") throw new Error(`${label}[${name}] must be a string`);
     total += Buffer.byteLength(content, "utf8");
   }
@@ -218,6 +304,13 @@ function assertRelativePath(name: string, label: string): void {
 function assertTimeout(value: unknown, label: string): void {
   if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > MAX_COMMAND_TIMEOUT_S) {
     throw new Error(`${label}: timeout must be an integer in 1..${MAX_COMMAND_TIMEOUT_S} seconds`);
+  }
+}
+
+/** Approval waits are longer than command timeouts: 120s default, 600s cap. */
+function assertApprovalTimeout(value: unknown, label: string): void {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > MAX_APPROVAL_TIMEOUT_S) {
+    throw new Error(`${label}: timeout must be an integer in 1..${MAX_APPROVAL_TIMEOUT_S} seconds`);
   }
 }
 
@@ -253,6 +346,13 @@ export function validateToolInput(input: ToolInput, opts: { allowExtension: bool
   if (typeof input.name !== "string" || !NAME_RE.test(input.name)) {
     throw new Error("tool name must match ^[a-z][a-z0-9_-]{0,63}$");
   }
+  // Pi's MCP namespace is mcp__<server>__<tool>. An agent-authored tool must
+  // never claim a name there: a command tool named mcp__tools__tool_create
+  // would shadow the real tools MCP tool and could forge its tool_result
+  // payload (registry-extension.ts).
+  if (input.name.startsWith("mcp__")) {
+    throw new Error('tool name must not start with "mcp__" (reserved for Pi\'s MCP namespace)');
+  }
   if (typeof input.kind !== "string" || !TOOL_KINDS.has(input.kind)) {
     throw new Error(`tool kind must be one of mcp, command, extension`);
   }
@@ -261,6 +361,32 @@ export function validateToolInput(input: ToolInput, opts: { allowExtension: bool
   }
   if (typeof input.description !== "string" || input.description.trim() === "") {
     throw new Error("tool description must be a non-empty string");
+  }
+
+  if (input.required_credentials !== undefined) {
+    if (!Array.isArray(input.required_credentials)) throw new Error("required_credentials must be an array of env var names");
+    if (input.required_credentials.length > MAX_REQUIRED_CREDENTIALS) {
+      throw new Error(`required_credentials may name at most ${MAX_REQUIRED_CREDENTIALS} env vars`);
+    }
+    const seen = new Set<string>();
+    for (const name of input.required_credentials) {
+      // Declaring a name grants nothing, but it must still be a plausible,
+      // non-service env name so the binding UI can offer it directly.
+      validateCredentialEnvName(name);
+      if (seen.has(name)) throw new Error(`required_credentials must not contain duplicates: ${name}`);
+      seen.add(name);
+    }
+  }
+
+  // The declarative approval gate only applies to command tools, where the
+  // worker can intercept the spawn. mcp tools are connected by Pi itself.
+  if (input.requires_approval !== undefined) {
+    if (typeof input.requires_approval !== "boolean") throw new Error("requires_approval must be a boolean");
+    if (input.kind !== "command") throw new Error("requires_approval is only valid for command tools");
+  }
+  if (input.approval_timeout_seconds !== undefined) {
+    if (input.kind !== "command") throw new Error("approval_timeout_seconds is only valid for command tools");
+    assertApprovalTimeout(input.approval_timeout_seconds, "approval_timeout_seconds");
   }
 
   if (input.input_schema !== undefined) {
@@ -300,6 +426,7 @@ export function validateToolInput(input: ToolInput, opts: { allowExtension: bool
       }
     }
     assertSourceFiles(command.files, "command.files");
+    assertNoCredentialArgv(command.argv);
     if (command.timeout_seconds !== undefined) assertTimeout(command.timeout_seconds, "command.timeout_seconds");
   } else if (input.command !== undefined) {
     throw new Error("command block is only valid for command tools");
@@ -334,6 +461,22 @@ export function validateToolInput(input: ToolInput, opts: { allowExtension: bool
         }
         if (/[\r\n\0]/.test(value)) {
           throw new Error(`mcp.headers[${name}]: value must not contain CR/LF or NUL`);
+        }
+        // Pi executes a leading "!" as a shell command and expands ${VAR} from
+        // the worker's process.env. An agent-authored MCP server must never
+        // reach the task token / service config that way.
+        if (value.trimStart().startsWith("!")) {
+          throw new Error(
+            `mcp.headers[${name}]: value must not start with "!" (shell-command expansion is reserved for human-authored tools)`,
+          );
+        }
+        for (const match of value.matchAll(FORBIDDEN_HEADER_VAR_RE)) {
+          const variable = match[1] ?? match[2];
+          if (FORBIDDEN_HEADER_VAR_PREFIX_RE.test(variable) || FORBIDDEN_HEADER_VARS.has(variable)) {
+            throw new Error(
+              `mcp.headers[${name}]: value must not reference ${variable} (service credentials must never be exposed to an agent-authored MCP server)`,
+            );
+          }
         }
       }
     }
@@ -379,6 +522,13 @@ const TOOLS_DESCRIPTION =
   "Author and manage this conversation's tools: tool_create, tool_list, tool_get, tool_update, tool_disable, tool_remove, tool_request_promotion. New command/mcp tools are live in the same turn";
 const FILES_DESCRIPTION =
   "Send files from this task's workspace to the user: send_file copies a file and adds a download link to the task view";
+const APPROVALS_DESCRIPTION =
+  "Ask a human to approve a specific action before doing it: request_approval blocks until approved, denied or expired (default 120s, max 600s)";
+/**
+ * MCP client timeout for the approvals server. It must EXCEED the approval
+ * cap, or Pi would abort the tool call before the service's own expiry.
+ */
+const APPROVALS_MCP_TIMEOUT_S = MAX_APPROVAL_TIMEOUT_S + 20;
 
 function builtinProvenance(): ToolManifest["provenance"] {
   return { task_id: null, root_id: null, origin: "builtin", created_at: utcnow(), sha256: "" };
@@ -456,6 +606,21 @@ export function builtinManifests(env: NodeJS.ProcessEnv, port?: number): ToolMan
       status: "active",
       mcp: { url: filesUrl, headers, exposure: "direct", timeout: 30 },
       provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: filesUrl, headers })) },
+    });
+  }
+  const approvalsUrl = env.ISIDORE_APPROVALS_URL || (port !== undefined ? `http://127.0.0.1:${port}/mcp/approvals` : undefined);
+  if (approvalsUrl) {
+    const headers = { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" };
+    manifests.push({
+      id: "builtin:approvals",
+      name: "approvals",
+      version: 1,
+      kind: "mcp",
+      description: APPROVALS_DESCRIPTION,
+      scope: "global",
+      status: "active",
+      mcp: { url: approvalsUrl, headers, exposure: "direct", timeout: APPROVALS_MCP_TIMEOUT_S },
+      provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: approvalsUrl, headers })) },
     });
   }
   const extensions: Array<[string, string]> = [
@@ -567,6 +732,9 @@ export class ToolRegistry {
     if (RESERVED_TOOL_NAMES.has(name) || BUILTIN_NAMES.has(name)) {
       throw new Error(`tool name "${name}" is reserved`);
     }
+    if (name.startsWith("mcp__")) {
+      throw new Error(`tool name "${name}" is reserved: the mcp__ prefix belongs to Pi's MCP namespace`);
+    }
     const normalized = mcpNamespaceKey(name);
     for (const builtin of BUILTIN_NAMES) {
       if (mcpNamespaceKey(builtin) === normalized) {
@@ -600,6 +768,9 @@ export class ToolRegistry {
   assertGlobalNameAvailable(name: string, excludeId: string | null): void {
     if (RESERVED_TOOL_NAMES.has(name) || BUILTIN_NAMES.has(name)) {
       throw new Error(`tool name "${name}" is reserved`);
+    }
+    if (name.startsWith("mcp__")) {
+      throw new Error(`tool name "${name}" is reserved: the mcp__ prefix belongs to Pi's MCP namespace`);
     }
     const normalized = mcpNamespaceKey(name);
     for (const builtin of BUILTIN_NAMES) {
@@ -660,6 +831,11 @@ export class ToolRegistry {
       scope: owner.scope,
       status,
       ...(input.input_schema !== undefined ? { input_schema: input.input_schema } : {}),
+      ...(input.required_credentials !== undefined ? { required_credentials: input.required_credentials } : {}),
+      ...(input.requires_approval !== undefined ? { requires_approval: input.requires_approval } : {}),
+      ...(input.approval_timeout_seconds !== undefined
+        ? { approval_timeout_seconds: input.approval_timeout_seconds }
+        : {}),
       ...(input.mcp !== undefined ? { mcp: input.mcp } : {}),
       ...(input.command !== undefined ? { command: input.command } : {}),
       ...(input.extension !== undefined ? { extension: input.extension } : {}),
@@ -738,13 +914,24 @@ export class ToolRegistry {
       status: index.status,
       description: input.description,
       input_schema: input.input_schema,
+      required_credentials: input.required_credentials,
+      requires_approval: input.requires_approval,
+      approval_timeout_seconds: input.approval_timeout_seconds,
       mcp: input.mcp,
       command: input.command,
       extension: input.extension,
       provenance: { ...current.provenance, created_at: utcnow(), sha256: provenanceHash(input) },
     };
     // Drop keys the new version no longer carries (spread keeps undefined otherwise).
-    for (const key of ["input_schema", "mcp", "command", "extension"] as const) {
+    for (const key of [
+      "input_schema",
+      "required_credentials",
+      "requires_approval",
+      "approval_timeout_seconds",
+      "mcp",
+      "command",
+      "extension",
+    ] as const) {
       if (manifest[key] === undefined) delete manifest[key];
     }
     this.assertManifestSize(manifest);
@@ -909,6 +1096,24 @@ export class ToolRegistry {
     const seenIds = new Set<string>();
     const seenNames = new Set<string>();
     const rank = (index: ToolIndex): number => (index.scope === "task" ? 0 : index.scope === "conversation" ? 1 : 3);
+    // Builtins are resolved FIRST and can never be shadowed by a pre-existing
+    // on-disk manifest that happens to use a now-reserved name (e.g. a tool
+    // authored before "approvals" became a builtin). Without this ordering a
+    // stored tool shadows builtin:approvals via `seenNames`.
+    const builtinNamespaceKeys = new Set([...BUILTIN_NAMES].map(mcpNamespaceKey));
+    const isReservedOrBuiltin = (name: string): boolean =>
+      RESERVED_TOOL_NAMES.has(name) || BUILTIN_NAMES.has(name) || builtinNamespaceKeys.has(mcpNamespaceKey(name));
+    const push = (manifest: ToolManifest): void => {
+      if (seenNames.has(manifest.name)) {
+        warnings.push(`duplicate tool name "${manifest.name}": ${manifest.id} skipped in favour of a higher-precedence tool`);
+        return;
+      }
+      seenNames.add(manifest.name);
+      resolved.push({ manifest, cachePath: null });
+    };
+    for (const manifest of builtinManifests(this.env, this.port)) {
+      push(manifest);
+    }
     const active = this.list().filter(
       (index) =>
         index.status === "active" &&
@@ -918,18 +1123,14 @@ export class ToolRegistry {
     );
     // Stable sort: list() order (name, id) is kept within each precedence rank.
     active.sort((a, b) => rank(a) - rank(b));
-    const push = (manifest: ToolManifest): void => {
-      if (seenNames.has(manifest.name)) {
-        warnings.push(`duplicate tool name "${manifest.name}": ${manifest.id} skipped in favour of a higher-precedence tool`);
-        return;
-      }
-      seenNames.add(manifest.name);
-      resolved.push({ manifest, cachePath: null });
-    };
     for (const index of active) {
       const manifest = this.get(index.id);
       if (!manifest) {
         warnings.push(`tool ${index.id} has no readable manifest`);
+        continue;
+      }
+      if (isReservedOrBuiltin(manifest.name)) {
+        warnings.push(`stored tool ${manifest.id} uses reserved/builtin name "${manifest.name}" and was skipped`);
         continue;
       }
       // Overlay the LIVE scope/status: the immutable manifest may carry a
@@ -956,11 +1157,12 @@ export class ToolRegistry {
         warnings.push(`pinned tool ${pin.id} version ${pin.version} is missing`);
         continue;
       }
+      if (isReservedOrBuiltin(manifest.name)) {
+        warnings.push(`pinned tool ${pin.id} uses reserved/builtin name "${manifest.name}" and was skipped`);
+        continue;
+      }
       push(withLiveState(manifest, index));
       seenIds.add(pin.id);
-    }
-    for (const manifest of builtinManifests(this.env, this.port)) {
-      push(manifest);
     }
     return resolved;
   }

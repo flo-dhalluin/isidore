@@ -1,0 +1,573 @@
+/**
+ * Credential/config store + admin API tests (Phase 1).
+ *
+ * Covers the security-relevant surface only: secret masking on read, 0600
+ * persistence, the ≥ 8-char secret floor, env-name validation (denylist and
+ * reserved prefixes), admin-only routes (task tokens get 401), the
+ * expected_version 409 guard on binding, stale-binding computation, the
+ * credential-delete binding guard, the append-only audit log, and the
+ * authoring-time argv rejections (URL userinfo / http.extraHeader).
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { type Settings } from "../src/config.ts";
+import { CredentialStore, validateCredentialEnvName } from "../src/credentials.ts";
+import { SCRUB_PREFIXES } from "../src/env-scrub.ts";
+import { createApp } from "../src/server.ts";
+
+const ADMIN = "test-token";
+const adminAuth = { authorization: `Bearer ${ADMIN}` };
+const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+function settingsFor(dir: string): Settings {
+  const workerScript = join(dir, "worker.sh");
+  writeFileSync(workerScript, "#!/bin/sh\ncat > request.json\nprintf 'ok\\n'\n");
+  return {
+    stateDir: join(dir, "state"),
+    host: "127.0.0.1",
+    port: 0,
+    token: ADMIN,
+    model: null,
+    workerScript,
+    workerBin: "sh",
+    piMode: "print",
+    maxWorkers: 2,
+    timeout: null,
+    maxOutput: 200_000,
+    schedulerUrl: null,
+    schedulerToken: null,
+    schedulerTokenFile: null,
+    telegramToken: null,
+    telegramChats: new Set(),
+    telegramWebhookUrl: null,
+    telegramWebhookSecret: null,
+    sandboxBin: null,
+    unsafeNoSandbox: true,
+    toolsUrl: null,
+  };
+}
+
+type App = Awaited<ReturnType<typeof createApp>>["app"];
+type Tokens = Awaited<ReturnType<typeof createApp>>["tokens"];
+
+async function makeTask(app: App, prompt: string, origin = "web"): Promise<any> {
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/tasks",
+    headers: adminAuth,
+    payload: { prompt, origin },
+  });
+  assert.equal(created.statusCode, 202);
+  const id = created.json().id;
+  for (let i = 0; i < 250; i++) {
+    const response = await app.inject({ method: "GET", url: `/api/tasks/${id}`, headers: adminAuth });
+    const task = response.json();
+    if (task.done) return task;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("task did not finish");
+}
+
+/** Mint a task token for a real persisted conversation. */
+async function conversation(app: App, tokens: Tokens) {
+  const task = await makeTask(app, "authoring conversation");
+  return { task, rootId: task.id, token: tokens.issue(task) };
+}
+
+const rpc = (method: string, params?: unknown, id = 1) => ({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) });
+
+async function call(app: App, token: string, name: string, args: Record<string, unknown> = {}) {
+  const response = await app.inject({
+    method: "POST",
+    url: "/mcp/tools",
+    headers: bearer(token),
+    payload: rpc("tools/call", { name, arguments: args }) as never,
+  });
+  assert.equal(response.statusCode, 200);
+  const result = response.json().result;
+  assert.ok(result, `expected a result: ${response.body}`);
+  return result as { content: Array<{ type: string; text?: string }>; structuredContent?: any; isError?: boolean };
+}
+
+const createArgs = (name: string, overrides: Record<string, unknown> = {}) => ({
+  name,
+  kind: "command",
+  description: `test tool ${name}`,
+  input_schema: { type: "object", properties: {} },
+  argv: ["echo", "hi"],
+  files: { "run.sh": "#!/bin/sh\necho hi\n" },
+  ...overrides,
+});
+
+async function author(app: App, token: string, name: string, overrides: Record<string, unknown> = {}) {
+  const created = await call(app, token, "tool_create", createArgs(name, overrides));
+  assert.ok(!created.isError, JSON.stringify(created));
+  return created.structuredContent.manifest;
+}
+
+const mode = (path: string): number => statSync(path).mode & 0o777;
+
+async function closeApp(app: App, dir: string): Promise<void> {
+  await app.close();
+  rmSync(dir, { recursive: true, force: true });
+}
+
+test("env-scrub exports SCRUB_PREFIXES for the binding validator", () => {
+  assert.deepEqual(SCRUB_PREFIXES, ["ISIDORE_", "SCHEDULER_", "PI_SANDBOX_"]);
+});
+
+test("secret values are masked on read; config values are readable", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app } = await createApp(settings);
+  try {
+    const secret = "correct-horse-battery-staple";
+    const put = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/github_token",
+      headers: adminAuth,
+      payload: { value: secret, kind: "secret", description: "fine-grained PAT" },
+    });
+    assert.equal(put.statusCode, 200, put.body);
+    assert.equal(put.json().credential.hasValue, true);
+    assert.equal(put.json().credential.value, undefined, "secret plaintext never returned");
+    assert.equal(put.body.includes(secret), false, "secret plaintext absent from the PUT response body");
+
+    const config = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/github_repo",
+      headers: adminAuth,
+      payload: { value: "acme/widgets", kind: "config" },
+    });
+    assert.equal(config.statusCode, 200, config.body);
+    assert.equal(config.json().credential.value, "acme/widgets");
+
+    const list = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+    assert.equal(list.statusCode, 200);
+    assert.equal(list.body.includes(secret), false, "secret plaintext absent from the list body");
+    const byKey = Object.fromEntries(list.json().credentials.map((c: any) => [c.key, c]));
+    assert.equal(byKey.github_token.kind, "secret");
+    assert.equal(byKey.github_token.hasValue, true);
+    assert.equal(byKey.github_token.value, undefined);
+    assert.equal(byKey.github_repo.value, "acme/widgets");
+
+    const single = await app.inject({ method: "GET", url: "/api/credentials/github_token", headers: adminAuth });
+    assert.equal(single.statusCode, 200);
+    assert.equal(single.body.includes(secret), false);
+    assert.equal(single.json().credential.value, undefined);
+
+    // The value is genuinely persisted service-side (API masking, not lossy storage).
+    const onDisk = JSON.parse(readFileSync(join(settings.stateDir, "credentials.json"), "utf8"));
+    assert.equal(onDisk.github_token.value, secret);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("credentials.json, credential-bindings.json and audit.jsonl are 0600", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const tool = await author(app, owner.token, "sync");
+    const bind = await app.inject({
+      method: "PUT",
+      url: `/api/tools/${tool.id}/credentials`,
+      headers: adminAuth,
+      payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } },
+    });
+    assert.equal(bind.statusCode, 200, bind.body);
+    await app.inject({ method: "GET", url: "/api/audit", headers: adminAuth });
+
+    assert.equal(mode(join(settings.stateDir, "credentials.json")), 0o600);
+    assert.equal(mode(join(settings.stateDir, "credential-bindings.json")), 0o600);
+    assert.equal(mode(join(settings.stateDir, "audit.jsonl")), 0o600);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("secrets enforce an >= 8-char floor; config does not", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app } = await createApp(settings);
+  try {
+    for (const value of ["short", "1234567"]) {
+      const response = await app.inject({
+        method: "PUT",
+        url: "/api/credentials/too_short",
+        headers: adminAuth,
+        payload: { value, kind: "secret" },
+      });
+      assert.equal(response.statusCode, 400, `value ${JSON.stringify(value)} must be refused`);
+      assert.match(response.json().error, /8 characters/);
+    }
+    const empty = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/too_short",
+      headers: adminAuth,
+      payload: { value: "", kind: "secret" },
+    });
+    assert.equal(empty.statusCode, 400);
+    assert.match(empty.json().error, /non-empty/);
+    const floor = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/exactly_eight",
+      headers: adminAuth,
+      payload: { value: "12345678", kind: "secret" },
+    });
+    assert.equal(floor.statusCode, 200, floor.body);
+
+    const config = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/branch",
+      headers: adminAuth,
+      payload: { value: "v2", kind: "config" },
+    });
+    assert.equal(config.statusCode, 200, config.body);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("env-name denylist and reserved prefixes are refused with the offending key", async () => {
+  // Unit layer: the validator itself.
+  for (const name of ["PATH", "LD_PRELOAD", "NODE_OPTIONS", "GIT_ASKPASS", "HOME", "OPENROUTER_API_KEY", "HTTP_PROXY", "http_proxy"]) {
+    assert.throws(() => validateCredentialEnvName(name), new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+  for (const prefix of SCRUB_PREFIXES) {
+    assert.throws(() => validateCredentialEnvName(`${prefix}SECRET`), /reserved prefix/);
+  }
+  for (const name of ["GITHUB_TOKEN", "WEBCAL_PASSWORD", "A"]) {
+    assert.equal(validateCredentialEnvName(name), name);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const tool = await author(app, owner.token, "sync");
+    const bind = (env: Record<string, string>) =>
+      app.inject({
+        method: "PUT",
+        url: `/api/tools/${tool.id}/credentials`,
+        headers: adminAuth,
+        payload: { expected_version: 1, env },
+      });
+    for (const bad of ["PATH", "ISIDORE_TASK_TOKEN", "LD_PRELOAD", "http_proxy", "HOME", "GIT_ASKPASS", "OPENROUTER_API_KEY"]) {
+      const response = await bind({ [bad]: "github_token" });
+      assert.equal(response.statusCode, 400, `${bad} must be refused`);
+      assert.match(response.json().error, new RegExp(bad));
+    }
+    // Unknown credential key and lowercase (non-env) names are refused too.
+    assert.equal((await bind({ GITHUB_TOKEN: "does_not_exist" })).statusCode, 400);
+    assert.equal((await bind({ github_token: "github_token" })).statusCode, 400);
+    // A valid name binds.
+    assert.equal((await bind({ GITHUB_TOKEN: "github_token" })).statusCode, 200);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("every credentials route is admin-only: task tokens get 401", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const tool = await author(app, owner.token, "sync");
+    const routes: Array<[string, string, unknown?]> = [
+      ["GET", "/api/credentials"],
+      ["GET", "/api/credentials/github_token"],
+      ["PUT", "/api/credentials/github_token", { value: "another-secret", kind: "secret" }],
+      ["DELETE", "/api/credentials/github_token"],
+      ["GET", `/api/tools/${tool.id}/credentials`],
+      ["PUT", `/api/tools/${tool.id}/credentials`, { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } }],
+      ["DELETE", `/api/tools/${tool.id}/credentials`],
+      ["GET", "/api/audit"],
+    ];
+    for (const headers of [{}, bearer("bogus"), bearer(owner.token)]) {
+      for (const [method, url, payload] of routes) {
+        const response = await app.inject({ method: method as "GET", url, headers, payload: payload as never });
+        assert.equal(response.statusCode, 401, `${method} ${url} with ${JSON.stringify(headers)}`);
+      }
+    }
+    // The rejected attempts changed nothing.
+    const list = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+    assert.equal(list.json().credentials[0].hasValue, true);
+    const binding = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(binding.json().binding, null);
+    // Admin works via Bearer and via ?token=.
+    assert.equal((await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: `/api/credentials?token=${ADMIN}` })).statusCode, 200);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("binding requires expected_version; a moved tool returns 409 and rollback restores freshness", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const tool = await author(app, owner.token, "sync", { required_credentials: ["GITHUB_TOKEN"] });
+
+    // Missing/non-integer version is a 400; a mismatched one is a 409.
+    const noVersion = await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(noVersion.statusCode, 400);
+    const wrong = await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 99, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(wrong.statusCode, 409);
+    assert.match(wrong.json().error, /version 99/);
+
+    const first = await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(first.statusCode, 200, first.body);
+    assert.equal(first.json().stale, false);
+    assert.equal(first.json().binding.version, 1);
+    assert.match(first.json().binding.source_sha256, /^[0-9a-f]{64}$/);
+
+    // The agent publishes v2 in the same conversation: the binding is orphaned.
+    const updated = await call(app, owner.token, "tool_update", { id: tool.id, ...createArgs("sync", { argv: ["echo", "v2"] }) });
+    assert.ok(!updated.isError, JSON.stringify(updated));
+
+    const afterUpdate = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(afterUpdate.json().stale, true, "v1 binding is stale against v2");
+    assert.equal(afterUpdate.json().binding.version, 1, "the old binding record is kept, not silently dropped");
+
+    const stalePut = await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(stalePut.statusCode, 409);
+    assert.match(stalePut.json().error, /now at version 2/);
+
+    // Re-binding is a fresh action at the reviewed version.
+    const rebind = await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 2, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(rebind.statusCode, 200, rebind.body);
+    assert.equal(rebind.json().stale, false);
+
+    // Rollback to the reviewed version revalidates the binding (not a bypass).
+    const rollback = await app.inject({ method: "POST", url: `/api/tools/${tool.id}/rollback`, headers: adminAuth, payload: { version: 1 } });
+    assert.equal(rollback.statusCode, 200, rollback.body);
+    const afterRollback = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(afterRollback.json().stale, true, "binding at v2 is stale once current moves to v1");
+
+    // Bind v1 again, then rollback to v1: source hash matches, so not stale.
+    await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } } });
+    const fresh = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(fresh.json().stale, false);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("deleting a referenced credential is 409 unless forced; force orphans the binding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const tool = await author(app, owner.token, "sync");
+    await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } } });
+
+    const blocked = await app.inject({ method: "DELETE", url: "/api/credentials/github_token", headers: adminAuth });
+    assert.equal(blocked.statusCode, 409);
+    assert.deepEqual(blocked.json().bound_to, [tool.id]);
+
+    const forced = await app.inject({ method: "DELETE", url: "/api/credentials/github_token?force=1", headers: adminAuth });
+    assert.equal(forced.statusCode, 204, forced.body);
+    assert.equal((await app.inject({ method: "GET", url: "/api/credentials/github_token", headers: adminAuth })).statusCode, 404);
+
+    // The binding record survives (orphaned): the tool must fail loudly rather
+    // than silently lose an env var and run with a loosened scope.
+    const binding = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.ok(binding.json().binding, "binding record kept after force-delete");
+    assert.equal(binding.json().binding.env.GITHUB_TOKEN, "github_token");
+
+    // A binding PUT now reports the unknown credential rather than silently storing it.
+    const rebind = await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(rebind.statusCode, 400);
+
+    // Unbind then delete the (already gone) credential: 404.
+    assert.equal((await app.inject({ method: "DELETE", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth })).statusCode, 204);
+    assert.equal((await app.inject({ method: "DELETE", url: "/api/credentials/github_token", headers: adminAuth })).statusCode, 404);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+/** Put a secret, author a command tool, and bind it; returns the tool manifest. */
+async function boundTool(app: App, token: string, name: string): Promise<any> {
+  await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+  const tool = await author(app, token, name, { required_credentials: ["GITHUB_TOKEN"] });
+  const bound = await app.inject({
+    method: "PUT",
+    url: `/api/tools/${tool.id}/credentials`,
+    headers: adminAuth,
+    payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } },
+  });
+  assert.equal(bound.statusCode, 200, bound.body);
+  return tool;
+}
+
+/** The removed tool's binding must be gone, bound_to cleared, and the key deletable. */
+async function assertGarbageCollected(app: App, settings: Settings, toolId: string): Promise<void> {
+  const bindings = JSON.parse(readFileSync(join(settings.stateDir, "credential-bindings.json"), "utf8"));
+  assert.equal(bindings[toolId], undefined, "binding record removed from credential-bindings.json");
+  const list = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+  const record = list.json().credentials.find((c: any) => c.key === "github_token");
+  assert.deepEqual(record.bound_to, [], "bound_to cleared on GET /api/credentials");
+  assert.equal(
+    (await app.inject({ method: "DELETE", url: "/api/credentials/github_token", headers: adminAuth })).statusCode,
+    204,
+    "credential must be deletable without ?force=1 once its only binding is gone",
+  );
+  const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+  assert.ok(
+    audit.json().entries.some((entry: any) => entry.kind === "binding_delete" && entry.tool_id === toolId),
+    "binding_delete must be audited",
+  );
+}
+
+test("tool_remove (MCP) garbage-collects the removed tool's credential binding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    const tool = await boundTool(app, owner.token, "sync");
+    const removed = await call(app, owner.token, "tool_remove", { id: tool.id });
+    assert.ok(!removed.isError, JSON.stringify(removed));
+    await assertGarbageCollected(app, settings, tool.id);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("DELETE /api/tools/:id garbage-collects the removed tool's credential binding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    const tool = await boundTool(app, owner.token, "sync");
+    const deleted = await app.inject({ method: "DELETE", url: `/api/tools/${tool.id}`, headers: adminAuth });
+    assert.equal(deleted.statusCode, 204, deleted.body);
+    await assertGarbageCollected(app, settings, tool.id);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("cascading DELETE /api/tasks/:taskId garbage-collects the conversation's tool bindings", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    const tool = await boundTool(app, owner.token, "sync");
+    const deleted = await app.inject({ method: "DELETE", url: `/api/tasks/${owner.rootId}`, headers: adminAuth });
+    assert.equal(deleted.statusCode, 204, deleted.body);
+    await assertGarbageCollected(app, settings, tool.id);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("audit log is append-only, records keys not values, and is queryable by kind", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    const secret = "correct-horse-battery-staple";
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: secret, kind: "secret" } });
+    const tool = await author(app, owner.token, "sync");
+    await app.inject({ method: "PUT", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" }, note: "reviewed v1 source" } });
+    await app.inject({ method: "DELETE", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+
+    const credentialAudit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    assert.equal(credentialAudit.statusCode, 200);
+    assert.equal(credentialAudit.body.includes(secret), false, "audit never records credential values");
+    const kinds = credentialAudit.json().entries.map((entry: any) => entry.kind);
+    assert.ok(kinds.includes("credential_put"));
+    assert.ok(kinds.includes("binding_put"));
+    assert.ok(kinds.includes("binding_delete"));
+    const bindingEntry = credentialAudit.json().entries.find((entry: any) => entry.kind === "binding_put");
+    assert.deepEqual(bindingEntry.credential_keys, ["github_token"]);
+    assert.equal(bindingEntry.tool_id, tool.id);
+    assert.equal(bindingEntry.tool_version, 1);
+    assert.equal(bindingEntry.actor, "admin");
+    assert.equal(bindingEntry.note, "reviewed v1 source");
+
+    const approvalAudit = await app.inject({ method: "GET", url: "/api/audit?kind=approval", headers: adminAuth });
+    assert.equal(approvalAudit.json().entries.length, 0);
+
+    assert.equal((await app.inject({ method: "GET", url: "/api/audit?kind=bogus", headers: adminAuth })).statusCode, 400);
+    assert.equal((await app.inject({ method: "GET", url: "/api/audit?limit=2", headers: adminAuth })).json().entries.length, 2);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("authoring rejects URL userinfo and http.extraHeader in command argv; required_credentials is accepted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    const badArgvs = [
+      ["git", "clone", "https://user:token@github.com/org/repo"],
+      ["git", "clone", "https://x-access-token@github.com/org/repo"],
+      ["git", "-c", "http.extraHeader=Authorization: Bearer x", "fetch"],
+      ["git", "--config=http.extraHeader=Authorization: Bearer x", "fetch"],
+      ["git", "-chttp.extraHeader=Authorization: Bearer x", "fetch"],
+    ];
+    for (const argv of badArgvs) {
+      const created = await call(app, owner.token, "tool_create", createArgs("badargv", { argv }));
+      assert.equal(created.isError, true, `argv must be rejected: ${JSON.stringify(argv)}`);
+      assert.match(created.content[0].text ?? "", /argv/);
+    }
+    const ok = await author(app, owner.token, "safeclone", {
+      argv: ["git", "clone", "https://github.com/org/repo"],
+      required_credentials: ["GITHUB_TOKEN"],
+    });
+    assert.deepEqual(ok.required_credentials, ["GITHUB_TOKEN"]);
+    assert.match(ok.provenance.sha256, /^[0-9a-f]{64}$/);
+
+    // required_credentials is validated like a binding env name (reserved / denied names refused).
+    for (const names of [["PATH"], ["ISIDORE_TASK_TOKEN"], "GITHUB_TOKEN"]) {
+      const created = await call(app, owner.token, "tool_create", createArgs("badreq", { required_credentials: names }));
+      assert.equal(created.isError, true, `required_credentials must be rejected: ${JSON.stringify(names)}`);
+    }
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("CredentialStore loads and tightens a pre-existing world-readable store", () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  try {
+    const stateDir = join(dir, "state");
+    const store = new CredentialStore(stateDir);
+    store.put({ key: "github_token", value: "hunter2hunter2", kind: "secret" });
+    // Simulate a legacy/world-readable file, then reload.
+    writeFileSync(join(stateDir, "credentials.json"), readFileSync(join(stateDir, "credentials.json")), { mode: 0o644 });
+    if (existsSync(join(stateDir, "credentials.json"))) {
+      // The constructor's chmod is applied on reload.
+      const reloaded = new CredentialStore(stateDir);
+      assert.equal(mode(join(stateDir, "credentials.json")), 0o600);
+      assert.equal(reloaded.get("github_token")?.value, "hunter2hunter2");
+      assert.equal(reloaded.summary("github_token")?.value, undefined, "secret masked even after reload");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
