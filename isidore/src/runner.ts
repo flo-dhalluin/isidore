@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { CredentialBinding, CredentialStore, ToolCredentialValue, ToolCredentials } from "./credentials.ts";
+import { MAX_APPROVAL_TIMEOUT_S, type ApprovalStore } from "./approvals.ts";
 import { createTask, isDone, rootId, type Task, type TaskStore, utcnow } from "./store.ts";
 import { stageToolCache } from "./tool-cache.ts";
 import { TokenRegistry } from "./tokens.ts";
-import { builtinManifests, type ResolvedTool, type ToolRegistry } from "./tools.ts";
+import { builtinManifests, type ResolvedTool, type ToolManifest, type ToolRegistry } from "./tools.ts";
 import { uploadPath } from "./uploads.ts";
 import { MAX_EVENT_TEXT } from "./limits.ts";
 
@@ -43,6 +45,25 @@ export interface RunnerOptions {
   toolsUrl?: string | null;
   /** Root of the service-only upload store; defaults to <ISIDORE_STATE ?? /state>/uploads. */
   uploadsRoot?: string;
+  /**
+   * Credential/config store (Phase 1). When set, execute() resolves each
+   * command tool's binding fail-closed and ships the values to the worker over
+   * stdin; without it no credentials are injected.
+   */
+  credentials?: CredentialStore;
+  /**
+   * Loopback base URL of this app (e.g. `http://127.0.0.1:8920`) for the MCP
+   * credential proxy (Phase 1b). When set, a bound MCP tool's `mcp.url` is
+   * rewritten at resolve time to `${base}/mcp/proxy/<toolId>`. Null disables
+   * rewriting (no credentials are shipped to MCP tools either way).
+   */
+  mcpProxyBaseUrl?: string | null;
+  /**
+   * Out-of-band approval store (Phase 2). Used to abort a task's pending
+   * approvals when the task is cancelled or finishes, so a blocked worker
+   * never holds its slot until the approval timeout.
+   */
+  approvals?: ApprovalStore | null;
 }
 
 export interface WorkerImage {
@@ -65,6 +86,20 @@ export interface WorkerRequest {
   tools?: ResolvedTool[];
   /** Uploaded images for this turn, base64-encoded via stdin; never on disk in workspace. */
   images?: WorkerImage[];
+  /**
+   * Bound credential/config env, keyed by tool id then env name, delivered via
+   * stdin (never the exec env). Additive; the JSONL output contract is
+   * untouched. A stale/removed/unbound tool simply has no entry.
+   */
+  toolCredentials?: ToolCredentials;
+  /** Post-run workspace secret-scan mode; service reads ISIDORE_CREDENTIAL_WORKSPACE_SCAN. */
+  credentialWorkspaceScan?: "warn" | "off";
+  /**
+   * Loopback base URL of the isidore app, used by the worker's declarative
+   * approval gate to create/wait on an approval. Additive; null disables the
+   * gate (a tool declaring requires_approval then fails closed).
+   */
+  serviceUrl?: string | null;
 }
 
 export function buildWorkerRequest(
@@ -73,6 +108,11 @@ export function buildWorkerRequest(
   apiKey: string | null = null,
   tools?: ResolvedTool[],
   images?: WorkerImage[],
+  toolCredentials?: ToolCredentials,
+  credentialWorkspaceScan?: "warn" | "off",
+  serviceUrl?: string | null,
+  taskToken?: string | null,
+  taskOrigin?: string | null,
 ): WorkerRequest {
   return {
     prompt: task.prompt,
@@ -81,6 +121,11 @@ export function buildWorkerRequest(
     apiKey,
     ...(tools ? { tools } : {}),
     ...(images && images.length > 0 ? { images } : {}),
+    ...(toolCredentials && Object.keys(toolCredentials).length > 0 ? { toolCredentials } : {}),
+    ...(credentialWorkspaceScan ? { credentialWorkspaceScan } : {}),
+    ...(serviceUrl ? { serviceUrl } : {}),
+    ...(taskToken ? { taskToken } : {}),
+    ...(taskOrigin ? { taskOrigin } : {}),
   };
 }
 
@@ -328,6 +373,9 @@ export class Runner {
   private readonly toolCacheRoot: string;
   private readonly toolsUrl: string | null;
   private readonly uploadsRoot: string;
+  private readonly credentials: CredentialStore | null;
+  private readonly mcpProxyBaseUrl: string | null;
+  private readonly approvals: ApprovalStore | null;
   private readonly procs = new Map<string, ChildProcess>();
   private readonly jobs = new Set<Promise<void>>();
   private active = 0;
@@ -353,6 +401,9 @@ export class Runner {
     this.toolCacheRoot = options.toolCacheRoot ?? join(this.baseEnv.ISIDORE_STATE ?? "/state", "tool-cache");
     this.toolsUrl = options.toolsUrl ?? this.baseEnv.ISIDORE_TOOLS_URL ?? null;
     this.uploadsRoot = options.uploadsRoot ?? join(this.baseEnv.ISIDORE_STATE ?? "/state", "uploads");
+    this.credentials = options.credentials ?? null;
+    this.mcpProxyBaseUrl = options.mcpProxyBaseUrl ?? null;
+    this.approvals = options.approvals ?? null;
     this.sweepToolCacheStaging();
     if (this.unsafeNoSandbox) {
       console.error("======================================================================");
@@ -424,6 +475,9 @@ export class Runner {
     task.finished_at = utcnow();
     this.store.update(task);
     this.notify(task);
+    // Release a worker blocked in waitForDecision BEFORE killing it: the wait
+    // resolves as "cancelled" instead of lingering until the approval timeout.
+    this.approvals?.cancelForTask(id, "task cancelled");
     const proc = this.procs.get(id);
     if (proc && proc.exitCode === null && proc.signalCode === null) kill(proc);
     return true;
@@ -456,6 +510,131 @@ export class Runner {
     const resolved = this.registry.resolveFor({ rootId: rootId(task), taskId: task.id, inherited }, warnings);
     for (const warning of warnings) console.error(`isidore: tool resolution: ${warning}`);
     return resolved;
+  }
+
+  /** Post-run workspace scan mode; off only when explicitly set to "off". */
+  private workspaceScanMode(): "warn" | "off" {
+    return this.baseEnv.ISIDORE_CREDENTIAL_WORKSPACE_SCAN === "off" ? "off" : "warn";
+  }
+
+  /**
+   * Validate one tool's human binding fail-closed (§1.2.2). Any mismatch —
+   * moved version, changed source hash, tool no longer active, missing
+   * referenced credential — yields a `{binding, reason}` to be dropped, never
+   * a partial grant. Returns null when the tool has no binding at all.
+   */
+  private resolveBinding(
+    manifest: ToolManifest,
+  ): { binding: CredentialBinding; values: Record<string, ToolCredentialValue> } | { binding: CredentialBinding; reason: string } | null {
+    if (!this.credentials) return null;
+    const binding = this.credentials.getBinding(manifest.id);
+    if (!binding) return null;
+    const index = this.registry?.getIndex(manifest.id);
+    if (!this.registry || !index || index.status !== "active") {
+      return { binding, reason: "tool is not active in the registry" };
+    }
+    if (binding.version !== manifest.version) {
+      return { binding, reason: `bound to v${binding.version} but resolved v${manifest.version}` };
+    }
+    if (binding.source_sha256 !== manifest.provenance.sha256) {
+      return { binding, reason: "source hash no longer matches the reviewed version" };
+    }
+    const values: Record<string, ToolCredentialValue> = {};
+    for (const [name, key] of Object.entries(binding.env)) {
+      const record = this.credentials.get(key);
+      if (!record) return { binding, reason: `references missing credential "${key}"` };
+      values[name] = { value: record.value, kind: record.kind };
+    }
+    return { binding, values };
+  }
+
+  /** Loud fail-closed drop: task warning + append-only audit entry. */
+  private dropBinding(binding: CredentialBinding, manifest: ToolManifest, reason: string, warnings: string[]): void {
+    warnings.push(
+      `credential_binding_stale: ${manifest.name} (${manifest.id}) v${manifest.version} — ${reason}; credentials dropped`,
+    );
+    this.credentials?.audit({
+      kind: "binding_stale_drop",
+      actor: "system",
+      tool_id: manifest.id,
+      tool_version: manifest.version,
+      source_sha256: manifest.provenance.sha256,
+      credential_keys: Object.values(binding.env),
+      note: reason,
+    });
+  }
+
+  /**
+   * Resolve each command tool's human binding fail-closed (§1.2.2) and return
+   * the env map shipped to the worker over stdin, keyed by tool id. MCP
+   * credentials never travel here — they go via the service-side proxy.
+   */
+  private resolveToolCredentials(resolved: ResolvedTool[], warnings: string[]): ToolCredentials {
+    const credentials: ToolCredentials = {};
+    if (!this.credentials) return credentials;
+    for (const tool of resolved) {
+      const manifest = tool.manifest;
+      // Only command tools receive env injection; MCP credentials go via the
+      // service-side proxy (Phase 1b) and extension modules get nothing here.
+      if (manifest.kind !== "command") continue;
+      const resolvedBinding = this.resolveBinding(manifest);
+      if (!resolvedBinding) continue;
+      if ("reason" in resolvedBinding) {
+        this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings);
+        continue;
+      }
+      if (Object.keys(resolvedBinding.values).length > 0) {
+        credentials[manifest.id] = {
+          version: resolvedBinding.binding.version,
+          source_sha256: resolvedBinding.binding.source_sha256,
+          env: resolvedBinding.values,
+        };
+      }
+    }
+    return credentials;
+  }
+
+  /**
+   * Rewrite each bound MCP tool's `mcp.url` to the loopback credential proxy
+   * (§1.3.2) and replace its bound `${ENV}` header templates with the task
+   * token header. The real upstream URL and the credential headers stay
+   * service-side (registry + binding): the worker only ever holds a
+   * task-scoped loopback URL that is worthless off-box and dies with the
+   * token. A stale binding is dropped (not proxied), so the tool fails loudly
+   * rather than running with a loosened header set.
+   */
+  private rewriteMcpProxies(resolved: ResolvedTool[], warnings: string[]): void {
+    if (!this.credentials || !this.mcpProxyBaseUrl) return;
+    const base = this.mcpProxyBaseUrl.replace(/\/$/, "");
+    for (const tool of resolved) {
+      const manifest = tool.manifest;
+      if (manifest.kind !== "mcp" || !manifest.mcp) continue;
+      const resolvedBinding = this.resolveBinding(manifest);
+      if (!resolvedBinding) continue;
+      if ("reason" in resolvedBinding) {
+        this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings);
+        continue;
+      }
+      const boundNames = new Set(Object.keys(resolvedBinding.binding.env));
+      const headers: Record<string, string> = {};
+      for (const [name, value] of Object.entries(manifest.mcp.headers ?? {})) {
+        // Drop any header that interpolates a bound env name; the proxy injects
+        // the real value upstream. Unbound templates (e.g. origin) pass through.
+        const referencesBound = [...value.matchAll(/\$\{([A-Z][A-Z0-9_]{0,62})\}/g)].some((match) =>
+          boundNames.has(match[1]),
+        );
+        if (referencesBound) continue;
+        // Never let a manifest-supplied case-variant "authorization" header
+        // collide with (or concatenate onto) the task-token Authorization set
+        // below; fetch/Headers would send both.
+        if (name.toLowerCase() === "authorization") continue;
+        headers[name] = value;
+      }
+      // Authenticates the caller to the proxy; stripped before the upstream
+      // call, where the reviewed credential headers are injected instead.
+      headers.Authorization = "Bearer ${ISIDORE_TASK_TOKEN}";
+      manifest.mcp = { ...manifest.mcp, url: `${base}/mcp/proxy/${manifest.id}`, headers };
+    }
   }
 
   private notify(task: Task): void {
@@ -541,36 +720,45 @@ export class Runner {
     this.notify(task);
 
     const resolved = this.resolveTools(task);
-    stageToolCache(this.registry, this.toolCacheRoot, rootId(task), resolved);
+    const credentialWarnings: string[] = [];
+    const toolCredentials = this.resolveToolCredentials(resolved, credentialWarnings);
+    this.rewriteMcpProxies(resolved, credentialWarnings);
+    task.warnings.push(...credentialWarnings);
+    for (const warning of credentialWarnings) console.error(`isidore: ${warning}`);
+    stageToolCache(this.registry, this.toolCacheRoot, rootId(task), resolved, new Set(Object.keys(toolCredentials)));
     const uploads = Array.isArray(task.uploads) ? task.uploads : [];
     const images: WorkerImage[] = uploads.map((upload) => ({
       data: readFileSync(uploadPath(this.uploadsRoot, rootId(task), upload.id)).toString("base64"),
       mimeType: upload.content_type,
     }));
+    // Per-task capability token: minted at spawn, revoked in finalise() — or
+    // immediately below if anything before/including spawn throws, so a
+    // fail-closed task never leaks a live token into the registry. It travels
+    // to the worker via stdin (WorkerRequest.taskToken), NOT the exec env, so
+    // an agent-authored MCP header can never exfiltrate it via Pi expansion.
+    const token = this.tokens.issue(task);
+    const taskOrigin = task.origin || "web";
     const request = buildWorkerRequest(
       task,
       this.model,
       this.baseEnv.OPENROUTER_API_KEY ?? null,
       resolved,
       images,
+      toolCredentials,
+      this.workspaceScanMode(),
+      // The worker's approval gate talks to THIS app over loopback (never the
+      // exec env, so a bash child cannot reach it: it lacks the task token).
+      this.mcpProxyBaseUrl,
+      token,
+      taskOrigin,
     );
     // In dev the worker is TypeScript; Node runs it with type stripping.
     const workerArgs = this.workerScript.endsWith(".ts")
       ? ["--experimental-strip-types", this.workerScript]
       : [this.workerScript];
-    // Per-task capability token: minted at spawn, revoked in finalise() — or
-    // immediately below if anything before/including spawn throws, so a
-    // fail-closed task never leaks a live token into the registry.
-    // Set AFTER the prefix scrub so it survives into the worker env (Pi
-    // expands it into the scheduler MCP headers); bash children never see it.
-    const token = this.tokens.issue(task);
     let proc: ChildProcess;
     try {
-      const env: NodeJS.ProcessEnv = {
-        ...this.env(workspace),
-        ISIDORE_TASK_ORIGIN: task.origin || "web",
-        ISIDORE_TASK_TOKEN: token,
-      };
+      const env: NodeJS.ProcessEnv = this.env(workspace);
       let bin = this.workerBin;
       let args = workerArgs;
       if (!this.unsafeNoSandbox) {
@@ -618,19 +806,77 @@ export class Runner {
 
     let timedOut = false;
     let timer: NodeJS.Timeout | undefined;
-    if (this.timeout !== null) {
+    // Deadline-based task timeout so approval waits can PAUSE it (section
+    // 2.1.1): a slow human must not destroy the in-flight task, and a stuck
+    // approval must not wedge the worker slot forever either.
+    let deadline = this.timeout === null ? null : Date.now() + this.timeout * 1000;
+    let approvalWaitStartedAt: number | null = null;
+    // Multiple command tools can block on approvals concurrently; the task
+    // deadline stays paused until EVERY one of them has emitted its end event.
+    const activeApprovalWaits = new Set<string>();
+    let approvalWatchdog: NodeJS.Timeout | undefined;
+    const armTaskTimer = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (deadline === null) return;
       timer = setTimeout(() => {
         timedOut = true;
         task.error = `timed out after ${this.timeout}s`;
         kill(proc);
-      }, this.timeout * 1000);
-    }
+      }, Math.max(0, deadline - Date.now()));
+    };
+    const onApprovalWait = (phase: "start" | "end", approvalId: string): void => {
+      if (this.timeout === null) return;
+      if (phase === "start") {
+        activeApprovalWaits.add(approvalId);
+        // Keep one continuous paused window: only the first start records the
+        // timestamp, so overlapping waits are not double-counted.
+        if (approvalWaitStartedAt === null) approvalWaitStartedAt = Date.now();
+        // Pause the deadline clock, but never forever: the approval itself is
+        // capped at MAX_APPROVAL_TIMEOUT_S, so a missing "end" event means the
+        // worker is wedged and the task must die.
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        // Re-arm so the watchdog budget covers the latest pending approval.
+        if (approvalWatchdog) {
+          clearTimeout(approvalWatchdog);
+          approvalWatchdog = undefined;
+        }
+        approvalWatchdog = setTimeout(() => {
+          timedOut = true;
+          task.error = `approval wait exceeded ${MAX_APPROVAL_TIMEOUT_S}s`;
+          kill(proc);
+        }, MAX_APPROVAL_TIMEOUT_S * 1000 + 60_000);
+        return;
+      }
+      activeApprovalWaits.delete(approvalId);
+      if (activeApprovalWaits.size > 0) return; // another approval is still pending
+      if (approvalWaitStartedAt === null) return;
+      const waited = Date.now() - approvalWaitStartedAt;
+      approvalWaitStartedAt = null;
+      if (approvalWatchdog) {
+        clearTimeout(approvalWatchdog);
+        approvalWatchdog = undefined;
+      }
+      // Give the time back: approval-wait duration is excluded from the task
+      // deadline, so a human who takes 90s does not consume the work budget.
+      if (deadline !== null) deadline += waited;
+      armTaskTimer();
+    };
+    armTaskTimer();
 
     try {
-      await this.consumeJson(task, proc);
+      await this.consumeJson(task, proc, onApprovalWait);
     } finally {
       if (timer) clearTimeout(timer);
+      if (approvalWatchdog) clearTimeout(approvalWatchdog);
       this.procs.delete(task.id);
+      // Any approval still pending for this task can never be consumed now.
+      this.approvals?.cancelForTask(task.id, "task finished");
       this.finalise(task, proc.exitCode, timedOut);
     }
   }
@@ -640,7 +886,11 @@ export class Runner {
    * structured records; the transcript is built from streamed text. In print
    * mode the transcript is replaced by the final assistant answer.
    */
-  private consumeJson(task: Task, proc: ChildProcess): Promise<void> {
+  private consumeJson(
+    task: Task,
+    proc: ChildProcess,
+    onApprovalWait?: (phase: "start" | "end", approvalId: string) => void,
+  ): Promise<void> {
     return new Promise((resolve) => {
       let buffer = "";
       let lastSave = 0;
@@ -658,6 +908,48 @@ export class Runner {
 
       const handle = (record: Record<string, unknown>): void => {
         const kind = record.type;
+        // Additive worker event (not a Pi session event): a bound command tool
+        // left a secret under the workspace. Detection only; the secret is
+        // treated as compromised and must be rotated, never silently scrubbed.
+        if (kind === "credential_warning") {
+          const warning = String(record.warning ?? "credential_warning");
+          const toolId = typeof record.toolId === "string" ? record.toolId : "";
+          const toolName = String(record.toolName ?? "tool");
+          const files = Array.isArray(record.files) ? record.files.map((entry) => String(entry)) : [];
+          const envNames = Array.isArray(record.envNames) ? record.envNames.map((entry) => String(entry)) : [];
+          task.warnings.push(
+            `${warning}: ${toolName} (${toolId}) left ${envNames.join(", ") || "a bound secret"} in ${files.join(", ") || "the workspace"} — rotate it`,
+          );
+          this.credentials?.audit({
+            kind: "credential_leaked_to_workspace",
+            actor: "system",
+            tool_id: toolId,
+            ...(typeof record.toolVersion === "number" ? { tool_version: record.toolVersion } : {}),
+            credential_keys: envNames,
+            ...(files.length > 0 ? { note: files.join(", ") } : {}),
+          });
+          persist(true);
+          return;
+        }
+        if (kind === "approval_wait") {
+          // Additive worker event (section 2.1.1): the worker began/ended a
+          // declarative approval wait. The runner pauses ISIDORE_TASK_TIMEOUT
+          // for the duration instead of killing in-flight work mid-approval.
+          const phase = record.phase === "start" ? "start" : record.phase === "end" ? "end" : null;
+          if (!phase) return;
+          const toolName = typeof record.toolName === "string" ? record.toolName : "tool";
+          task.warnings = task.warnings.filter(
+            (warning) => warning !== `awaiting_approval: ${toolName}`,
+          );
+          if (phase === "start") task.warnings.push(`awaiting_approval: ${toolName}`);
+          // Older/mocked workers may omit approvalId; a single sentinel keeps
+          // start/end paired so the deadline still pauses correctly.
+          const approvalId =
+            typeof record.approvalId === "string" && record.approvalId ? record.approvalId : "__default__";
+          onApprovalWait?.(phase, approvalId);
+          persist(true);
+          return;
+        }
         if (kind === "tool_execution_start") {
           task.tool_calls.push({
             id: String(record.toolCallId ?? ""),

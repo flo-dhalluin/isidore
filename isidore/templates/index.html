@@ -21,6 +21,7 @@
   button { background: var(--accent); color: #fff; border: 0; padding: .55rem .9rem; font: inherit;
            cursor: pointer; flex: 0 0 auto; }
   button.ghost { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  button.danger { background: transparent; color: #c53030; border: 1px solid var(--line); }
   button:disabled { opacity: .5; cursor: default; }
   .tasks { display: grid; gap: .6rem; }
   .task { border: 1px solid var(--line); padding: .7rem .8rem; cursor: pointer; }
@@ -69,6 +70,16 @@
   .upload-chip .upload-rm:hover { color: #c53030; }
   .hint { color: var(--muted); font-size: .8rem; margin: .45rem 0 0; }
   #upload-err { margin: .45rem 0 0; font-size: .82rem; }
+  /* Pending out-of-band approvals, polled while tasks run. */
+  .approvals:empty { display: none; }
+  .approval { border: 1px solid #b7791f; border-left: 3px solid #b7791f; padding: .7rem .8rem;
+              background: rgba(183,121,31,.08); margin-bottom: 1rem; }
+  .approval header { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+  .approval .tool-name { font-weight: 600; }
+  .approval .approval-summary { margin: .4rem 0 0; white-space: pre-wrap; word-break: break-word; }
+  .approval .untrusted { color: #b7791f; font-size: .82rem; margin: .4rem 0 0; }
+  .approval pre { margin: .5rem 0 0; max-height: 12rem; }
+  .approval .actions { display: flex; gap: .5rem; margin-top: .6rem; }
   h2 { font-size: .85rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin: 0 0 .6rem; }
   .schedule { border: 1px solid var(--line); padding: .7rem .8rem; }
   .schedule header { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
@@ -82,6 +93,7 @@
 
   <div class="layout">
     <main>
+      <div id="approvals" class="approvals"></div>
       <form id="run">
         <textarea id="prompt" placeholder="What should the agent do?" required></textarea>
         <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
@@ -392,8 +404,58 @@ async function refreshSchedules() {
   catch (e) { $("schedule-list").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 
+function approvalCard(a) {
+  const args = a.args && Object.keys(a.args).length
+    ? `<pre class="approval-args">${esc(JSON.stringify(a.args, null, 2))}</pre>` : "";
+  // Agent-authored summaries are untrusted prose gating a real action; the
+  // marker is not optional (see docs/briefs/tool-plan.md section 2.2.3).
+  const untrusted = a.summary_source === "agent"
+    ? `<p class="untrusted">⚠️ description provided by the agent — not verified by isidore</p>` : "";
+  const tool = esc(a.tool_name || "tool") +
+    (a.tool_version === null || a.tool_version === undefined ? "" : " v" + esc(a.tool_version));
+  return `<article class="approval" data-approval="${esc(a.id)}">
+    <header><span class="who">approval required</span> <span class="tool-name">${tool}</span>
+      <span class="id">${esc(a.id)}</span></header>
+    ${untrusted}
+    <p class="approval-summary">${esc(a.summary)}</p>
+    ${args}
+    <div class="actions">
+      <button data-approve="${esc(a.id)}">Approve</button>
+      <button class="danger" data-deny="${esc(a.id)}">Deny</button>
+    </div>
+  </article>`;
+}
+
+function renderApprovals(list) {
+  $("approvals").innerHTML = list.map(approvalCard).join("");
+  document.querySelectorAll("[data-approve]").forEach((b) => {
+    b.onclick = async (ev) => {
+      ev.stopPropagation();
+      b.disabled = true;
+      try { await api("/api/approvals/" + encodeURIComponent(b.dataset.approve) + "/approve", {method: "POST", body: "{}"}); }
+      catch (e) { alert(e.message); }
+      refreshApprovals();
+    };
+  });
+  document.querySelectorAll("[data-deny]").forEach((b) => {
+    b.onclick = async (ev) => {
+      ev.stopPropagation();
+      b.disabled = true;
+      try { await api("/api/approvals/" + encodeURIComponent(b.dataset.deny) + "/deny", {method: "POST", body: "{}"}); }
+      catch (e) { alert(e.message); }
+      refreshApprovals();
+    };
+  });
+}
+
+async function refreshApprovals() {
+  try { renderApprovals((await api("/api/approvals?status=pending")).approvals || []); }
+  catch (e) { $("approvals").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
 async function refresh() {
   refreshSchedules();
+  refreshApprovals();
   try { render(await api("/api/tasks?limit=50")); }
   catch (e) { $("tasks").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }

@@ -75,6 +75,13 @@ export interface Task {
   artifacts: Artifact[];
   /** Images uploaded by the user for this turn, newest last. */
   uploads: Upload[];
+  /**
+   * Loud, non-fatal service warnings surfaced on the task (Phase 1):
+   * `credential_binding_stale` when a bound tool version moved, and
+   * `credential_leaked_to_workspace` when the post-run scan finds a secret.
+   * Never carries secret values.
+   */
+  warnings: string[];
 }
 
 export type PublicTask = Task & { done: boolean };
@@ -125,6 +132,7 @@ export function createTask(prompt: string, overrides: Partial<Task> = {}): Task 
     tool_calls: [],
     artifacts: [],
     uploads: [],
+    warnings: [],
     ...overrides,
   };
 }
@@ -150,6 +158,7 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "tool_calls",
   "artifacts",
   "uploads",
+  "warnings",
 ]);
 
 function fromDict(data: Record<string, unknown>): Task {
@@ -163,6 +172,7 @@ function fromDict(data: Record<string, unknown>): Task {
   if (!Array.isArray(task.artifacts)) task.artifacts = [];
   if (!Array.isArray(task.uploads)) task.uploads = [];
   if (!Array.isArray(task.tool_calls)) task.tool_calls = [];
+  if (!Array.isArray(task.warnings)) task.warnings = [];
   return task;
 }
 

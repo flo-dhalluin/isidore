@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { artifactPath, contentDisposition, removeConversationArtifacts } from "./artifacts.ts";
 import { deny, resolveAuth } from "./auth.ts";
 import { artifactsDir, generateAdminToken, tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, writeAdminToken, type Settings } from "./config.ts";
+import { ApprovalStore } from "./approvals.ts";
+import { registerApprovalsApi } from "./approvals-api.ts";
+import { registerApprovalsMcp } from "./approvals-mcp.ts";
+import { CredentialStore } from "./credentials.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
 import { ModelCapabilities } from "./model-capabilities.ts";
 import { Runner } from "./runner.ts";
@@ -16,7 +20,9 @@ import { ToolRegistry } from "./tools.ts";
 import { removeToolCacheCopies } from "./tool-cache.ts";
 import { registerToolsApi } from "./tools-api.ts";
 import { registerToolsMcp } from "./tools-mcp.ts";
+import { registerCredentialsApi } from "./credentials-api.ts";
 import { registerFilesMcp } from "./files-mcp.ts";
+import { registerMcpProxy } from "./mcp-proxy.ts";
 import {
   ALLOWED_IMAGE_MIMES,
   UploadError,
@@ -80,6 +86,16 @@ export async function createApp(
   // env + port feed builtinManifests (builtin:tools URL fallback, Phase 3).
   const registry = new ToolRegistry(toolsDir(settings), process.env, settings.port);
   const toolCacheRoot = toolCacheDir(settings);
+  // Credential/config store (Phase 1): 0600 files under the state dir, outside
+  // the Landlock sandbox rules. Secrets are write-only via /api/credentials;
+  // bindings are human-owned and pinned to a reviewed tool version.
+  const credentials = new CredentialStore(settings.stateDir);
+  // Out-of-band approval store (Phase 2): pending decisions live in memory +
+  // <stateDir>/approvals.json (0600); every transition lands in the shared
+  // append-only audit.jsonl through the credential store's sink.
+  const approvals = new ApprovalStore(settings.stateDir, {
+    audit: (entry) => credentials.audit(entry),
+  });
   const uploadsRoot = uploadsDir(settings);
   sweepUploadStaging(uploadsRoot);
   const capabilities = options.capabilities ?? new ModelCapabilities();
@@ -106,6 +122,13 @@ export async function createApp(
     toolCacheRoot,
     toolsUrl: settings.toolsUrl,
     uploadsRoot,
+    credentials,
+    // Loopback base for the MCP credential proxy (Phase 1b) and the worker's
+    // declarative approval gate: bound MCP tools' urls are rewritten to this
+    // app so the worker never holds the real upstream URL or credential
+    // headers, and approval requests never leave the box.
+    mcpProxyBaseUrl: `http://127.0.0.1:${settings.port}`,
+    approvals,
   });
 
   if (settings.telegramToken) {
@@ -113,6 +136,7 @@ export async function createApp(
       webhookUrl: settings.telegramWebhookUrl,
       webhookSecret: settings.telegramWebhookSecret,
       registry,
+      approvals,
       uploadsRoot,
       capabilities,
       defaultModel: settings.model,
@@ -130,7 +154,7 @@ export async function createApp(
 
   // Tools authoring MCP (Phase 3): stateless streamable-HTTP JSON-RPC, scoped
   // to the caller's conversation via the same resolveAuth as the REST API.
-  registerToolsMcp(app, { registry, tokens, adminToken, toolCacheRoot });
+  registerToolsMcp(app, { registry, tokens, adminToken, toolCacheRoot, credentials });
 
   // Files MCP: send_file copies a workspace file into the service-only
   // artifact store and attaches a download link to the calling task.
@@ -142,9 +166,39 @@ export async function createApp(
     artifactsRoot: artifactsDir(settings),
   });
 
+  // MCP credential proxy (Phase 1b): task-token-authenticated loopback route
+  // that injects human-bound headers upstream and strips them from responses.
+  registerMcpProxy(app, { registry, credentials, tokens, adminToken });
+
   // Human admin surface (Phase 4): /api/tools is ADMIN-ONLY (task tokens get
   // 401). Approval here is the only path that makes a tool active+global.
-  registerToolsApi(app, { registry, tokens, adminToken, toolCacheRoot });
+  registerToolsApi(app, { registry, tokens, adminToken, toolCacheRoot, credentials });
+
+  // Credential/config admin surface (Phase 1): also ADMIN-ONLY. Binding a
+  // secret to a tool version is a human review action; the agent MCP has no
+  // binding operation at any scope.
+  registerCredentialsApi(app, { credentials, registry, tokens, adminToken });
+
+  // Out-of-band user approval (Phase 2): task-scoped create + long-poll wait,
+  // ADMIN-ONLY approve/deny. The builtin `approvals` MCP is the programmatic
+  // path; the declarative `requires_approval` gate in the worker registry
+  // extension posts to the same REST routes. Telegram/Web-UI notification
+  // (Phase 3) plugs into the stores' onCreated hooks.
+  registerApprovalsApi(app, {
+    approvals,
+    tokens,
+    adminToken,
+    // Verify (never trust) a task caller's "service" summary claim: only a
+    // registry-resolved, active, caller-visible manifest with requires_approval
+    // may set summary_source: "service".
+    registry,
+    // New approvals are pushed to Telegram with inline Approve/Deny buttons
+    // (Phase 3). A null bot (Telegram disabled) is a no-op.
+    onCreated: (approval) => {
+      void bot?.notifyApproval(approval);
+    },
+  });
+  registerApprovalsMcp(app, { approvals, tokens, adminToken });
 
   // Logo/favicon: public static assets (no secrets), so the browser can fetch
   // them without the admin token. Served from templates/ next to the pages.
@@ -439,7 +493,25 @@ export async function createApp(
     // delete itself.
     try {
       const removed = registry.removeConversation(root);
-      for (const id of removed) removeToolCacheCopies(toolCacheRoot, id);
+      for (const id of removed) {
+        removeToolCacheCopies(toolCacheRoot, id);
+        // Garbage-collect orphaned credential bindings alongside the removed
+        // tool records (tool-plan §1.2.2). A binding for a deleted tool keeps
+        // its credential pinned for no one; the human grant is dead.
+        const binding = credentials.getBinding(id);
+        if (binding) {
+          credentials.deleteBinding(id);
+          credentials.audit({
+            kind: "binding_delete",
+            actor: "system",
+            tool_id: id,
+            tool_version: binding.version,
+            source_sha256: binding.source_sha256,
+            credential_keys: Object.values(binding.env),
+            note: "conversation delete garbage collection",
+          });
+        }
+      }
     } catch (error) {
       console.error(`isidore: tool registry cleanup for ${root} failed: ${error instanceof Error ? error.message : String(error)}`);
     }

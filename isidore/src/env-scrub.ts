@@ -12,7 +12,12 @@
  * re-adds `ISIDORE_TASK_TOKEN` *after* scrubbing when it builds the worker env.
  */
 
-const SCRUB_PREFIXES = ["ISIDORE_", "SCHEDULER_", "PI_SANDBOX_"];
+/**
+ * Prefixes scrubbed from every task child env. Exported so the credential
+ * binding validator (credentials.ts) can refuse binding targets that would
+ * reintroduce a service/secret variable the scrubber just removed.
+ */
+export const SCRUB_PREFIXES = ["ISIDORE_", "SCHEDULER_", "PI_SANDBOX_"];
 const SCRUB_KEYS = ["OPENROUTER_API_KEY"];
 
 /** Return a copy of `env` with secret/service variables removed. */

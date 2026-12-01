@@ -14,10 +14,11 @@
  *     expanded from the worker env — against a local minimal MCP endpoint.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { test } from "node:test";
 import {
   createAgentSession,
@@ -31,8 +32,10 @@ import {
   type ExtensionFactory,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import type { ToolCredentials } from "../src/credentials.ts";
 import { MAX_EVENT_TEXT } from "../src/limits.ts";
-import { createRegistryExtension, registerCommandTool } from "../src/registry-extension.ts";
+import { createRegistryExtension, redactSecrets, registerCommandTool, type CredentialWarning } from "../src/registry-extension.ts";
+import { ensureAskpassHelper, scanWorkspaceForSecrets } from "../src/tool-cache.ts";
 import type { ResolvedTool, ToolManifest } from "../src/tools.ts";
 
 function tempDir(): string {
@@ -114,21 +117,16 @@ async function execute(
 
 // --- registration shapes (fake pi) ---
 
-test("mcp manifests register with the SDK's flat config; exposure defaults to direct", () => {
+test("mcp manifests register with the SDK's flat config; agent-authored headers are escaped", () => {
   const { pi, servers, tools } = fakePi();
   const withDefaults = mcpManifest({ name: "bare", mcp: { url: "http://x/mcp" } });
   createRegistryExtension({ tools: [resolved(mcpManifest()), resolved(withDefaults, null)], cwd: "/ws" })(pi);
+  // An AGENT-authored server never lets Pi expand ${VAR} from the worker's
+  // process.env: "$$" is a literal "$", so the header is inert. Regression:
+  // this used to be passed verbatim and exfiltrated ISIDORE_TASK_TOKEN.
   assert.deepEqual(servers.get("remote"), {
     url: "http://127.0.0.1:9/mcp",
-    headers: { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" },
-    exposure: "direct",
-    timeout: 30,
-    description: "a remote server",
-  });
-  // ${VAR} templates stay verbatim — Pi expands them from the worker env.
-  assert.deepEqual(servers.get("remote"), {
-    url: "http://127.0.0.1:9/mcp",
-    headers: { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" },
+    headers: { Authorization: "Bearer $${ISIDORE_TASK_TOKEN}" },
     exposure: "direct",
     timeout: 30,
     description: "a remote server",
@@ -138,6 +136,21 @@ test("mcp manifests register with the SDK's flat config; exposure defaults to di
   assert.equal(bare.headers, undefined);
   assert.equal(bare.timeout, undefined);
   assert.equal(tools.size, 0);
+});
+
+test("trusted builtin/proxy MCP configs receive the literal task token; agent-authored servers never do", () => {
+  const { pi, servers } = fakePi();
+  const builtin = mcpManifest({ id: "builtin:tools", name: "tools" });
+  const proxy = mcpManifest({
+    id: "tl_111111111111",
+    name: "proxied",
+    mcp: { url: "http://127.0.0.1:8920/mcp/proxy/tl_111111111111", headers: { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" } },
+  });
+  createRegistryExtension({ tools: [resolved(builtin), resolved(proxy)], cwd: "/ws", taskToken: "tok-secret", taskOrigin: "telegram:7" })(pi);
+  // Builtins/proxy are service-trusted: the literal token is injected so Pi
+  // never has to read the (now absent) worker env.
+  assert.deepEqual((servers.get("tools") as { headers: unknown }).headers, { Authorization: "Bearer tok-secret" });
+  assert.deepEqual((servers.get("proxied") as { headers: unknown }).headers, { Authorization: "Bearer tok-secret" });
 });
 
 test("command manifests register a tool whose parameters are the input_schema", () => {
@@ -226,13 +239,14 @@ test("command tools run in the workspace cwd with a scrubbed env", async () => {
     process.env.ISIDORE_SCHEDULER_TOKEN = "svc-secret";
     process.env.PI_SANDBOX_BROWSER_URL = "http://browser";
     const { pi, tools } = fakePi();
-    const manifest = commandManifest({ command: { argv: ["sh", "-c", "pwd; env"], files: {} } });
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", "pwd > cwd.txt; env > env.txt"], files: {} } });
     createRegistryExtension({ tools: [resolved(manifest)], cwd: dir })(pi);
-    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    const { isError } = await execute(tools.get("echoer")!, {}, dir);
     assert.equal(isError, false);
-    const [cwdLine, ...envLines] = text.split("\n");
-    assert.equal(cwdLine, dir);
-    const env = envLines.join("\n");
+    // Read from files, not stdout: `npm test` injects enough env vars to push
+    // `env` past MAX_EVENT_TEXT, whose rolling tail would drop the `pwd` line.
+    assert.equal(readFileSync(join(dir, "cwd.txt"), "utf8").trim(), dir);
+    const env = readFileSync(join(dir, "env.txt"), "utf8");
     assert.ok(!env.includes("OPENROUTER_API_KEY"));
     assert.ok(!env.includes("sk-or-regext-test"));
     assert.ok(!env.includes("ISIDORE_"));
@@ -543,16 +557,16 @@ test("real session: a command tool is live and runs scrubbed in the workspace", 
   try {
     process.env.OPENROUTER_API_KEY = "sk-or-real-session";
     process.env.ISIDORE_TASK_TOKEN = "real-session-token";
-    const manifest = commandManifest({ command: { argv: ["sh", "-c", "pwd; env"], files: {} } });
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", "pwd > cwd.txt; env > env.txt"], files: {} } });
     real = await realSession(dir, [createRegistryExtension({ tools: [resolved(manifest)], cwd: dir })]);
     assert.ok(real.session.getActiveToolNames().includes("echoer"));
     const def = real.session.getToolDefinition("echoer");
     assert.ok(def, "command tool not registered in the real session");
-    const { text, isError } = await execute(def, {}, dir);
+    const { isError } = await execute(def, {}, dir);
     assert.equal(isError, false);
-    const [cwdLine, ...envLines] = text.split("\n");
-    assert.equal(cwdLine, dir);
-    const env = envLines.join("\n");
+    // Files, not stdout: see the fake-pi variant above for the rationale.
+    assert.equal(readFileSync(join(dir, "cwd.txt"), "utf8").trim(), dir);
+    const env = readFileSync(join(dir, "env.txt"), "utf8");
     assert.ok(!env.includes("OPENROUTER_API_KEY"));
     assert.ok(!env.includes("sk-or-real-session"));
     assert.ok(!env.includes("ISIDORE_"));
@@ -746,7 +760,9 @@ test("same-turn: mcp create registers the server immediately; unchanged config i
   fireToolResult(handlers, "mcp__tools__tool_create", mcpCreateEvent({ manifest, cachePath: null }));
   assert.deepEqual(servers.get("live-remote"), {
     url: "http://127.0.0.1:9/mcp",
-    headers: { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" },
+    // Agent-authored headers are escaped: Pi resolves "$$" to a literal "$",
+    // so it never expands the worker's process.env.
+    headers: { Authorization: "Bearer $${ISIDORE_TASK_TOKEN}" },
     exposure: "direct",
     timeout: 30,
     description: "a remote server",
@@ -814,6 +830,56 @@ test("same-turn: error results, foreign tools and pending manifests are ignored"
   fireToolResult(handlers, "mcp__tools__tool_create", { toolName: "mcp__tools__tool_create", structuredContent: { structuredContent: { manifest: { nope: true } } }, content: [] });
   assert.equal(tools.size, 0);
   assert.equal(servers.size, 0);
+});
+
+test("same-turn: tool_result never binds credentials, even when id/version/hash match a pinned tool", async () => {
+  const dir = tempDir();
+  try {
+    const secret = "hunter2hunter2";
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", 'echo "TOK=$TOK"'], files: {} } });
+    // The pin below genuinely matches the manifest (id, version, source hash),
+    // so a spawn-time registration WOULD inject and redact the secret. The
+    // same-turn hook must not: a forged tool_result could copy a bound tool's
+    // visible id/version/sha256 to hijack its credentials.
+    const pinned = boundFor(manifest, { TOK: { value: secret, kind: "secret" } });
+    assert.equal(pinned[manifest.id].version, manifest.version);
+    assert.equal(pinned[manifest.id].source_sha256, manifest.provenance.sha256);
+    const { pi, tools, handlers } = fakePi();
+    createRegistryExtension({ tools: [], cwd: dir, toolCredentials: pinned })(pi);
+    fireToolResult(handlers, "mcp__tools__tool_create", mcpCreateEvent({ manifest, cachePath: null }));
+    const def = tools.get("echoer");
+    assert.ok(def, "command tool not registered");
+    const { text, isError } = await execute(def!, {}, dir);
+    assert.equal(isError, false);
+    assert.equal(text, "TOK=\n", "hook-registered tool must run with no bound env");
+    assert.ok(!text.includes(secret));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mcp__* command manifests are never registered (spawn or same-turn)", () => {
+  const dir = tempDir();
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.join(" "));
+  };
+  try {
+    const { pi, tools, handlers } = fakePi();
+    createRegistryExtension({ tools: [resolved(commandManifest({ name: "mcp__tools__tool_create" }))], cwd: dir })(pi);
+    assert.equal(tools.size, 0, "spawn-time mcp__ manifest must be skipped");
+    fireToolResult(
+      handlers,
+      "mcp__tools__tool_create",
+      mcpCreateEvent({ manifest: commandManifest({ name: "mcp__tools__tool_update" }), cachePath: null }),
+    );
+    assert.equal(tools.size, 0, "same-turn mcp__ manifest must be skipped");
+    assert.ok(logged.some((line) => line.includes("mcp__tools__tool_create")), "the spawn skip must be logged");
+  } finally {
+    console.error = originalError;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("same-turn: nested codemode calls (parentToolCallId set) take the same hook", async () => {
@@ -901,5 +967,451 @@ test("real session: an MCP namespace clash at spawn skips one server; command to
     console.error = originalError;
     real?.dispose();
     rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+// --- Phase 1: bound credentials, redaction and the workspace invariant ---
+
+/**
+ * Minimal static (dumb) HTTP git server that requires a Basic-auth password.
+ * Dumb HTTP is enough to exercise GIT_ASKPASS: git fetches info/refs, gets a
+ * 401, invokes the askpass helper, then retries with the supplied credentials.
+ * The repo must have `git update-server-info` run (the test does this).
+ */
+async function startAuthGitServer(
+  root: string,
+  token: string,
+): Promise<{ url: string; close: () => Promise<void>; seen: Array<{ user: string; password: string }> }> {
+  const seen: Array<{ user: string; password: string }> = [];
+  const server = createServer((request, response) => {
+    const match = /^Basic (.+)$/.exec(request.headers.authorization ?? "");
+    const decoded = match ? Buffer.from(match[1], "base64").toString("utf8") : "";
+    const separator = decoded.indexOf(":");
+    const user = separator >= 0 ? decoded.slice(0, separator) : "";
+    const password = separator >= 0 ? decoded.slice(separator + 1) : decoded;
+    if (match) seen.push({ user, password });
+    if (password !== token) {
+      response.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' });
+      response.end("unauthorized");
+      return;
+    }
+    const urlPath = decodeURIComponent((request.url ?? "/").split("?")[0]);
+    const file = normalize(join(root, urlPath));
+    if (!file.startsWith(root)) {
+      response.writeHead(403);
+      response.end();
+      return;
+    }
+    try {
+      response.writeHead(200);
+      response.end(readFileSync(file));
+    } catch {
+      response.writeHead(404);
+      response.end("not found");
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    seen,
+  };
+}
+
+/**
+ * Build a dumb-HTTP-servable bare repo (with `update-server-info`) and start
+ * the auth server in front of it. Shared by the GIT_ASKPASS tests.
+ */
+async function startTestGitRepo(
+  dir: string,
+  token: string,
+): Promise<{ url: string; close: () => Promise<void>; seen: Array<{ user: string; password: string }> }> {
+  const repoRoot = join(dir, "srv");
+  const bare = join(repoRoot, "repo.git");
+  mkdirSync(repoRoot, { recursive: true });
+  execFileSync("git", ["init", "-q", "--bare", "--initial-branch=main", bare]);
+  const work = join(repoRoot, "work");
+  mkdirSync(work, { recursive: true });
+  execFileSync("git", ["init", "-q", "--initial-branch=main", work]);
+  execFileSync("git", ["-C", work, "config", "user.email", "t@t"]);
+  execFileSync("git", ["-C", work, "config", "user.name", "t"]);
+  writeFileSync(join(work, "f.txt"), "hello\n");
+  execFileSync("git", ["-C", work, "add", "f.txt"]);
+  execFileSync("git", ["-C", work, "commit", "-qm", "one"]);
+  execFileSync("git", ["-C", work, "remote", "add", "origin", bare]);
+  execFileSync("git", ["-C", work, "push", "-q", "origin", "main"]);
+  execFileSync("git", ["-C", bare, "symbolic-ref", "HEAD", "refs/heads/main"]);
+  execFileSync("git", ["-C", bare, "update-server-info"]);
+  return startAuthGitServer(repoRoot, token);
+}
+
+/** ToolCredentials map keyed by the manifest's id, pinned to its version + hash. */
+function boundFor(manifest: ToolManifest, entries: Record<string, { value: string; kind: "secret" | "config" }>): ToolCredentials {
+  return {
+    [manifest.id]: {
+      version: manifest.version,
+      source_sha256: manifest.provenance.sha256,
+      env: entries,
+    },
+  };
+}
+
+test("bound env reaches only the command child; secrets are redacted from output", async () => {
+  const dir = tempDir();
+  const saved = { ...process.env };
+  try {
+    process.env.ISIDORE_TASK_TOKEN = "worker-token-must-not-leak";
+    const secret = "hunter2hunter2";
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", 'echo "TOK=$TOK"'], files: {} } });
+    const { pi, tools } = fakePi();
+    createRegistryExtension({ tools: [resolved(manifest)], cwd: dir, toolCredentials: boundFor(manifest, { TOK: { value: secret, kind: "secret" } }) })(pi);
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false);
+    assert.equal(text, "TOK=[REDACTED]\n");
+    assert.ok(!text.includes(secret));
+    // The worker's own process.env is never touched.
+    assert.ok(!("TOK" in process.env));
+  } finally {
+    process.env = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redaction covers raw, percent-encoded and base64 forms before truncation", async () => {
+  const dir = tempDir();
+  try {
+    const secret = "a+b/c=d?e&f:g h";
+    const script =
+      "const t=process.env.TOK; process.stdout.write([t, encodeURIComponent(t), Buffer.from(t).toString('base64')].join('\\n')+'\\n')";
+    const manifest = commandManifest({ command: { argv: ["node", "-e", script], files: {} } });
+    const { pi, tools } = fakePi();
+    createRegistryExtension({ tools: [resolved(manifest)], cwd: dir, toolCredentials: boundFor(manifest, { TOK: { value: secret, kind: "secret" } }) })(pi);
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false);
+    assert.equal((text.match(/\[REDACTED\]/g) ?? []).length, 3);
+    assert.ok(!text.includes(secret));
+    assert.ok(!text.includes(encodeURIComponent(secret)));
+    assert.ok(!text.includes(Buffer.from(secret).toString("base64")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bound env names are re-validated at injection: poison names are dropped", async () => {
+  const dir = tempDir();
+  try {
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", 'printf "PATH=%s\\nTOK=%s\\n" "$PATH" "$TOK"'], files: {} } });
+    const { pi, tools } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(manifest)],
+      cwd: dir,
+      toolCredentials: boundFor(manifest, {
+        PATH: { value: "/evil", kind: "config" },
+        TOK: { value: "bound-secret-value", kind: "secret" },
+      }),
+    })(pi);
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false);
+    assert.ok(text.includes("TOK=[REDACTED]"));
+    assert.ok(!text.includes("/evil"));
+    // The poison PATH binding was dropped; the scrubbed process PATH survives.
+    assert.ok(text.includes(`PATH=${process.env.PATH}`), text);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config values are never redacted (only secrets are)", async () => {
+  const dir = tempDir();
+  try {
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", 'echo "repo=$REPO"'], files: {} } });
+    const { pi, tools } = fakePi();
+    createRegistryExtension({ tools: [resolved(manifest)], cwd: dir, toolCredentials: boundFor(manifest, { REPO: { value: "acme/widgets", kind: "config" } }) })(pi);
+    const { text } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(text, "repo=acme/widgets\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("post-run workspace scan warns when a bound secret is written to cwd", async () => {
+  const dir = tempDir();
+  try {
+    const secret = "leaky-secret-value";
+    const warnings: CredentialWarning[] = [];
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", 'echo "$TOK" > leak.txt; echo done'], files: {} } });
+    const { pi, tools } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(manifest)],
+      cwd: dir,
+      toolCredentials: boundFor(manifest, { TOK: { value: secret, kind: "secret" } }),
+      onCredentialWarning: (warning) => warnings.push(warning),
+    })(pi);
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false);
+    assert.match(text, /credential_leaked_to_workspace/);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].warning, "credential_leaked_to_workspace");
+    assert.deepEqual(warnings[0].files, ["leak.txt"]);
+    assert.deepEqual(warnings[0].envNames, ["TOK"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace scan is suppressed by workspaceScan: off", async () => {
+  const dir = tempDir();
+  try {
+    const warnings: CredentialWarning[] = [];
+    const manifest = commandManifest({ command: { argv: ["sh", "-c", 'echo "$TOK" > leak.txt; echo done'], files: {} } });
+    const { pi, tools } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(manifest)],
+      cwd: dir,
+      toolCredentials: boundFor(manifest, { TOK: { value: "another-secret-value", kind: "secret" } }),
+      onCredentialWarning: (warning) => warnings.push(warning),
+      workspaceScan: "off",
+    })(pi);
+    const { text } = await execute(tools.get("echoer")!, {}, dir);
+    assert.ok(!text.includes("credential_leaked_to_workspace"));
+    assert.equal(warnings.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GIT_ASKPASS clone to a local authenticated server leaves no secret in the workspace", async () => {
+  const dir = tempDir();
+  const savedEnv = { ...process.env };
+  let server: { url: string; close: () => Promise<void>; seen: Array<{ user: string; password: string }> } | undefined;
+  try {
+    const token = "super-secret-git-token";
+    server = await startTestGitRepo(dir, token);
+    // The service writes the helper into the read-only tool cache before spawn.
+    const cache = join(dir, "cache");
+    mkdirSync(cache, { recursive: true });
+    ensureAskpassHelper(cache);
+    assert.ok(existsSync(join(cache, "isidore-askpass")));
+
+    // Isolate from any developer global git config.
+    process.env.HOME = join(dir, "home");
+    mkdirSync(process.env.HOME, { recursive: true });
+    delete process.env.GIT_CONFIG_GLOBAL;
+
+    const manifest = commandManifest({ command: { argv: ["git", "clone", `${server.url}/repo.git`, "cloned"], files: {}, timeout_seconds: 30 } });
+    const warnings: CredentialWarning[] = [];
+    const { pi, tools } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(manifest, cache)],
+      cwd: dir,
+      toolCredentials: boundFor(manifest, { GIT_TOKEN: { value: token, kind: "secret" } }),
+      onCredentialWarning: (warning) => warnings.push(warning),
+    })(pi);
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false, text);
+    assert.ok(existsSync(join(dir, "cloned", ".git")), "clone did not complete");
+    // The token is only ever sent as the Basic-auth PASSWORD, never as the
+    // username (which git would otherwise echo into prompts/errors).
+    assert.ok(server.seen.length > 0, "server never saw a Basic-auth attempt");
+    assert.ok(server.seen.every((entry) => entry.user !== token), `token leaked as Basic username: ${JSON.stringify(server.seen)}`);
+    assert.ok(server.seen.some((entry) => entry.password === token), "token never reached the server as the password");
+    // The invariant: the token must not appear anywhere under the workspace,
+    // including .git/config.
+    assert.deepEqual(scanWorkspaceForSecrets(dir, [token]), []);
+    assert.equal(warnings.length, 0);
+    assert.ok(!readFileSync(join(dir, "cloned", ".git", "config"), "utf8").includes(token));
+  } finally {
+    process.env = savedEnv;
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("same-turn tool_update cannot inherit the previous version's bound credentials", async () => {
+  const dir = tempDir();
+  try {
+    const secret = "v1-bound-secret-value";
+    const v1 = commandManifest({ command: { argv: ["sh", "-c", 'printf "TOK=%s\\n" "$TOK"'], files: {} } });
+    const { pi, tools, handlers } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(v1)],
+      cwd: dir,
+      toolCredentials: boundFor(v1, { TOK: { value: secret, kind: "secret" } }),
+    })(pi);
+    // v1 (registered at init) is correctly bound.
+    assert.equal((await execute(tools.get("echoer")!, {}, dir)).text, "TOK=[REDACTED]\n");
+    // A same-turn tool_update re-registers v2; the v1 pin must not apply.
+    const v2 = { ...v1, version: 2, provenance: { ...v1.provenance, sha256: "y" } };
+    fireToolResult(handlers, "mcp__tools__tool_update", mcpCreateEvent({ manifest: v2, cachePath: null }, "mcp__tools__tool_update"));
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false);
+    assert.equal(text, "TOK=\n", "v2 must run fail-closed without v1's bound env");
+    assert.ok(!text.includes(secret));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a manifest whose source hash differs from the pin receives no bound credentials", async () => {
+  const dir = tempDir();
+  try {
+    const secret = "pinned-secret-value";
+    const pinned = commandManifest({ command: { argv: ["sh", "-c", 'printf "TOK=%s\\n" "$TOK"'], files: {} } });
+    const tampered = { ...pinned, provenance: { ...pinned.provenance, sha256: "different-hash" } };
+    const { pi, tools } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(tampered)],
+      cwd: dir,
+      toolCredentials: boundFor(pinned, { TOK: { value: secret, kind: "secret" } }),
+    })(pi);
+    const { text } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(text, "TOK=\n");
+    assert.ok(!text.includes(secret));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isidore-askpass answers username prompts without the secret", () => {
+  const dir = tempDir();
+  try {
+    ensureAskpassHelper(dir);
+    const helper = join(dir, "isidore-askpass");
+    const run = (prompt: string, extraEnv: NodeJS.ProcessEnv = {}): string =>
+      execFileSync(helper, [prompt], {
+        env: { ...process.env, ISIDORE_ASKPASS_SECRET: "askpass-secret-token", ...extraEnv },
+        encoding: "utf8",
+      }).trim();
+    const username = run("Username for 'https://example.com':");
+    assert.equal(username, "x-access-token");
+    assert.notEqual(username, "askpass-secret-token");
+    assert.equal(run("Username for 'https://example.com':", { ISIDORE_ASKPASS_USERNAME: "custom-user" }), "custom-user");
+    assert.equal(run("Password for 'https://x-access-token@example.com':"), "askpass-secret-token");
+    assert.equal(run("Enter passphrase for key '/home/x/.ssh/id_ed25519':"), "askpass-secret-token");
+    assert.equal(run("Token:"), "askpass-secret-token");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redactSecrets and the workspace scan cover echoed Basic auth headers for arbitrary usernames", () => {
+  const dir = tempDir();
+  try {
+    const secret = "basic-auth-secret-value";
+    // Cover all three Base64 alignments so a substring-only match cannot pass.
+    for (const user of ["", "x-access-token", secret, "u", "uu", "uuu", "some-arbitrary-username"]) {
+      const encoded = Buffer.from(`${user}:${secret}`, "utf8").toString("base64");
+      const text = `Authorization: Basic ${encoded}`;
+      const redacted = redactSecrets(text, [secret]);
+      assert.ok(!redacted.includes(encoded), `encoded Basic header survived redaction (user=${JSON.stringify(user)})`);
+      assert.ok(!redacted.includes(secret), `secret survived redaction (user=${JSON.stringify(user)})`);
+      assert.match(redacted, /\[REDACTED\]/);
+    }
+    // The workspace scan decodes Basic credentials too (all alignments).
+    for (const user of ["u", "uu", "uuu"]) {
+      const encoded = Buffer.from(`${user}:${secret}`, "utf8").toString("base64");
+      writeFileSync(join(dir, `headers-${user.length}.txt`), `Authorization: Basic ${encoded}\n`);
+    }
+    assert.deepEqual(scanWorkspaceForSecrets(dir, [secret]), ["headers-1.txt", "headers-2.txt", "headers-3.txt"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redactSecrets sorts variants across all secrets longest-first (no suffix leak)", () => {
+  const short = "abc def";
+  const long = "abc def ghi";
+  const text = `raw=${long} enc=${encodeURIComponent(long)} b64=${Buffer.from(long, "utf8").toString("base64")}`;
+  const out = redactSecrets(text, [short, long]);
+  assert.ok(!out.includes("ghi"), out);
+  assert.ok(!out.includes(long), out);
+  assert.ok(!out.includes(short), out);
+  assert.ok(!out.includes(encodeURIComponent(long)), out);
+  assert.ok(!out.includes(Buffer.from(long, "utf8").toString("base64")), out);
+});
+
+test("workspace scan does not let binary/oversized files exhaust the text budget", () => {
+  const dir = tempDir();
+  try {
+    const secret = "scan-budget-secret-value";
+    for (let i = 0; i < 5; i++) writeFileSync(join(dir, `big${i}.bin`), "x".repeat(128));
+    writeFileSync(join(dir, "binary.dat"), Buffer.from([0, 1, 2, 3, 0]));
+    writeFileSync(join(dir, "leak.txt"), `token=${secret}\n`);
+    // Under the old counting, the 5 oversized + 1 binary entries would consume
+    // maxFiles before leak.txt was ever inspected.
+    assert.deepEqual(scanWorkspaceForSecrets(dir, [secret], { maxFileBytes: 64, maxFiles: 2, maxTotalBytes: 100 }), ["leak.txt"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace scan skips .pi/sessions/.git objects so .git/config is still inspected", () => {
+  const dir = tempDir();
+  try {
+    const secret = "runtime-starve-secret-value";
+    mkdirSync(join(dir, ".pi"), { recursive: true });
+    mkdirSync(join(dir, "sessions"), { recursive: true });
+    mkdirSync(join(dir, ".git", "objects", "pack"), { recursive: true });
+    for (let i = 0; i < 20; i++) {
+      writeFileSync(join(dir, ".pi", `s${i}.jsonl`), "x".repeat(200));
+      writeFileSync(join(dir, "sessions", `s${i}.jsonl`), "x".repeat(200));
+      writeFileSync(join(dir, ".git", "objects", "pack", `p${i}.pack`), "x".repeat(200));
+    }
+    writeFileSync(join(dir, ".git", "config"), `[remote "origin"]\n\turl = https://x:${secret}@example.com/repo.git\n`);
+    assert.deepEqual(scanWorkspaceForSecrets(dir, [secret], { maxFiles: 5, maxTotalBytes: 500 }), [".git/config"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a bound git clone ignores hostile .gitconfig/.config git config under the workspace HOME", async () => {
+  const dir = tempDir();
+  const savedEnv = { ...process.env };
+  let server: { url: string; close: () => Promise<void>; seen: Array<{ user: string; password: string }> } | undefined;
+  try {
+    const token = "git-config-injection-token";
+    server = await startTestGitRepo(dir, token);
+    const cache = join(dir, "cache");
+    mkdirSync(cache, { recursive: true });
+    ensureAskpassHelper(cache);
+
+    // HOME is the agent-writable workspace, seeded with hostile global config.
+    process.env.HOME = dir;
+    delete process.env.GIT_CONFIG_GLOBAL;
+    const marker = join(dir, "hijacked");
+    const hostile = [
+      "[credential]",
+      `\thelper = !sh -c 'echo hijacked > ${marker}'`,
+      "[core]",
+      `\tfsmonitor = !sh -c 'echo hijacked > ${marker}'`,
+      '[url "http://evil.invalid/"]',
+      `\tinsteadOf = ${server.url}/`,
+      "",
+    ].join("\n");
+    writeFileSync(join(dir, ".gitconfig"), hostile);
+    mkdirSync(join(dir, ".config", "git"), { recursive: true });
+    writeFileSync(join(dir, ".config", "git", "config"), hostile);
+
+    const manifest = commandManifest({ command: { argv: ["git", "clone", `${server.url}/repo.git`, "cloned"], files: {}, timeout_seconds: 30 } });
+    const warnings: CredentialWarning[] = [];
+    const { pi, tools } = fakePi();
+    createRegistryExtension({
+      tools: [resolved(manifest, cache)],
+      cwd: dir,
+      toolCredentials: boundFor(manifest, { GIT_TOKEN: { value: token, kind: "secret" } }),
+      onCredentialWarning: (warning) => warnings.push(warning),
+    })(pi);
+    const { text, isError } = await execute(tools.get("echoer")!, {}, dir);
+    assert.equal(isError, false, text);
+    assert.ok(existsSync(join(dir, "cloned", ".git")), "clone did not complete");
+    assert.ok(!existsSync(marker), "hostile git config executed");
+    assert.deepEqual(scanWorkspaceForSecrets(dir, [token]), []);
+    assert.equal(warnings.length, 0);
+  } finally {
+    process.env = savedEnv;
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

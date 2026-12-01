@@ -32,21 +32,244 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { AgentToolResult, ExtensionAPI, ExtensionFactory, ToolDefinition, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { scrubEnv } from "./env-scrub.ts";
+import { DEFAULT_APPROVAL_TIMEOUT_S, MAX_APPROVAL_TIMEOUT_S, MAX_SUMMARY_LENGTH, sanitizeApprovalText } from "./approvals.ts";
+import { MIN_SECRET_LENGTH, validateCredentialEnvName, type ToolCredentialValue, type ToolCredentials } from "./credentials.ts";
 import { DEFAULT_COMMAND_TIMEOUT_S, MAX_COMMAND_TIMEOUT_S, MAX_EVENT_TEXT } from "./limits.ts";
+import { ASKPASS_HELPER_NAME, redactBasicAuth, scanWorkspaceForSecrets, secretVariants } from "./tool-cache.ts";
 import type { ResolvedTool, ToolManifest } from "./tools.ts";
 
 export interface RegistryExtensionOptions {
   tools: ResolvedTool[];
   /** Workspace cwd for command tools (the conversation workspace). */
   cwd: string;
+  /**
+   * Bound credential/config env, keyed by tool id then env name, delivered from
+   * the runner over stdin. Injected ONLY into the matching command child — never
+   * into this worker's process.env and never into the bash tool's spawnHook.
+   */
+  toolCredentials?: ToolCredentials;
+  /** Receives post-run workspace-leak warnings; the worker relays them as JSONL. */
+  onCredentialWarning?: (warning: CredentialWarning) => void;
+  /** Post-run workspace scan mode; default on ("warn"). */
+  workspaceScan?: "warn" | "off";
+  /** Loopback isidore base URL for the declarative approval gate (over stdin). */
+  serviceUrl?: string | null;
+  /** Task capability token (delivered over stdin); never logged. */
+  taskToken?: string | null;
+  /** Task origin (delivered over stdin); interpolated into trusted scheduler headers. */
+  taskOrigin?: string | null;
+  /** Receives approval-wait start/end so the runner can pause the task timeout. */
+  onApprovalWait?: (event: ApprovalWaitEvent) => void;
+}
+
+/** Emitted around an approval wait; the runner pauses ISIDORE_TASK_TIMEOUT. */
+export interface ApprovalWaitEvent {
+  phase: "start" | "end";
+  approvalId: string;
+  toolId: string;
+  toolName: string;
+}
+
+/** Outcome of the declarative approval gate. `unavailable` always fails closed. */
+export interface ApprovalDecision {
+  approved: boolean;
+  status: "approved" | "denied" | "expired" | "cancelled" | "unavailable";
+  approvalId: string | null;
+  reason: string | null;
+}
+
+/** Loopback HTTP budget for creating an approval (the WAIT is long by design). */
+const APPROVAL_HTTP_TIMEOUT_MS = 15_000;
+
+/** Best-effort task-scoped cancel so an aborted call frees its pending slot. */
+async function cancelApproval(base: string, approvalId: string, taskToken: string | null | undefined): Promise<void> {
+  try {
+    await fetch(`${base}/api/approvals/${approvalId}/cancel`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${taskToken ?? ""}` },
+      signal: AbortSignal.timeout(APPROVAL_HTTP_TIMEOUT_MS),
+    });
+  } catch {
+    // Best effort: a failed cancel only leaves the record until expiry. A
+    // long-poll HTTP disconnect deliberately does NOT cancel (see approvals-api).
+  }
+}
+
+/**
+ * Declarative approval gate (docs/briefs/tool-plan.md section 2.2.1): create a
+ * service-derived approval for THIS command manifest and block until a human
+ * resolves it. Lives in the worker extension, i.e. BEFORE the spawn, so an
+ * agent cannot skip it.
+ *
+ * Fail closed on every error: no service URL, no token, HTTP failure, an
+ * unexpected status — the command does NOT run. A gate that degrades to
+ * "execute" when isidore is unreachable would not be a gate.
+ */
+export async function requestToolApproval(
+  manifest: ToolManifest,
+  params: Record<string, unknown>,
+  opts: { serviceUrl?: string | null; taskToken?: string | null; onApprovalWait?: (event: ApprovalWaitEvent) => void; signal?: AbortSignal } = {},
+): Promise<ApprovalDecision> {
+  const base = opts.serviceUrl ? opts.serviceUrl.replace(/\/$/, "") : null;
+  if (!base || !opts.taskToken) {
+    return {
+      approved: false,
+      status: "unavailable",
+      approvalId: null,
+      reason: "the approval service is not configured for this worker",
+    };
+  }
+  const timeoutS = Math.min(manifest.approval_timeout_seconds ?? DEFAULT_APPROVAL_TIMEOUT_S, MAX_APPROVAL_TIMEOUT_S);
+  // Service-derived summary: manifest name/version/description plus the
+  // validated params. Never model prose, and never a bound secret — resource
+  // identity arrives as human-set config env, so params carry content only.
+  const summary = sanitizeApprovalText(`${manifest.name} v${manifest.version}: ${manifest.description}`, MAX_SUMMARY_LENGTH);
+  let approvalId: string | null = null;
+  try {
+    const response = await fetch(`${base}/api/approvals`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${opts.taskToken}` },
+      body: JSON.stringify({
+        summary,
+        summary_source: "service",
+        tool_id: manifest.id,
+        tool_name: manifest.name,
+        tool_version: manifest.version,
+        args: params,
+        timeout_seconds: timeoutS,
+      }),
+      signal: AbortSignal.timeout(APPROVAL_HTTP_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      return {
+        approved: false,
+        status: "unavailable",
+        approvalId: null,
+        reason: `approval request failed (${response.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+      };
+    }
+    const created = (await response.json()) as { approval?: { id?: unknown } };
+    if (typeof created.approval?.id === "string") approvalId = created.approval.id;
+  } catch (error) {
+    return {
+      approved: false,
+      status: "unavailable",
+      approvalId: null,
+      reason: `approval request failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!approvalId) {
+    return { approved: false, status: "unavailable", approvalId: null, reason: "approval request returned no id" };
+  }
+
+  // The runner pauses the task deadline for the whole of this window.
+  opts.onApprovalWait?.({ phase: "start", approvalId, toolId: manifest.id, toolName: manifest.name });
+  try {
+    const budget = AbortSignal.timeout((timeoutS + 30) * 1000);
+    const waitSignal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
+    const response = await fetch(`${base}/api/approvals/${approvalId}/wait`, {
+      headers: { authorization: `Bearer ${opts.taskToken}` },
+      signal: waitSignal,
+    });
+    if (!response.ok) {
+      return { approved: false, status: "unavailable", approvalId, reason: `approval wait failed (${response.status})` };
+    }
+    const record = (await response.json()) as { status?: unknown; reason?: unknown };
+    const reason = typeof record.reason === "string" ? record.reason : null;
+    switch (record.status) {
+      case "approved":
+        return { approved: true, status: "approved", approvalId, reason };
+      case "denied":
+      case "expired":
+      case "cancelled":
+        return { approved: false, status: record.status, approvalId, reason };
+      default:
+        return { approved: false, status: "unavailable", approvalId, reason: `unexpected approval status: ${String(record.status)}` };
+    }
+  } catch (error) {
+    // An aborted tool call can never be resumed (the session is gone), so
+    // cancel the pending approval instead of leaving it actionable until
+    // expiry and counting against MAX_PENDING_PER_TASK.
+    if (opts.signal?.aborted) {
+      await cancelApproval(base, approvalId, opts.taskToken);
+    }
+    return {
+      approved: false,
+      status: "unavailable",
+      approvalId,
+      reason: `approval wait failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    opts.onApprovalWait?.({ phase: "end", approvalId, toolId: manifest.id, toolName: manifest.name });
+  }
+}
+
+/** Post-run scan / env-validation warning surfaced to the service. */
+export interface CredentialWarning {
+  warning: "credential_leaked_to_workspace";
+  toolId: string;
+  toolName: string;
+  toolVersion: number;
+  envNames: string[];
+  files: string[];
+}
+
+/** True for a service-trusted MCP config (builtins and the credential proxy). */
+function isTrustedMcpManifest(manifest: ToolManifest): boolean {
+  return manifest.id.startsWith("builtin:") || manifest.mcp?.url.includes("/mcp/proxy/") === true;
+}
+
+/**
+ * Escape a header value so Pi's `resolveConfigValue` treats it as a LITERAL:
+ * `$$` -> `$` and a leading `$!` -> `!`. Applied to agent-authored MCP servers
+ * so Pi can never expand `${ISIDORE_TASK_TOKEN}` from the worker's process.env
+ * or execute a leading `!` shell command. The stored manifest keeps the raw
+ * `${VAR}` text (mcp-proxy.ts resolves it service-side).
+ */
+function escapeMcpHeaderValue(value: string): string {
+  let escaped = value.replace(/\$/g, "$$$$");
+  if (escaped.startsWith("!")) escaped = `$${escaped}`;
+  return escaped;
+}
+
+/**
+ * Substitute the literal task token/origin into a TRUSTED (builtin / proxy)
+ * config's header values. These no longer live in the worker's process.env, so
+ * Pi must receive the resolved value; escaping keeps the literal intact even if
+ * a value itself contains `$`.
+ */
+function literalTrustedHeaders(
+  headers: Record<string, string>,
+  taskToken: string | null,
+  taskOrigin: string | null,
+): Record<string, string> {
+  const token = taskToken === null ? null : escapeMcpHeaderValue(taskToken);
+  const origin = taskOrigin === null ? null : escapeMcpHeaderValue(taskOrigin);
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    out[name] = value
+      .replace(/\$\{ISIDORE_TASK_TOKEN\}/g, token ?? "${ISIDORE_TASK_TOKEN}")
+      .replace(/\$\{ISIDORE_TASK_ORIGIN\}/g, origin ?? "${ISIDORE_TASK_ORIGIN}");
+  }
+  return out;
 }
 
 /** MCP config for a manifest, in the SDK's flat McpHttpServerConfig shape. */
-function mcpConfig(manifest: ToolManifest): Parameters<ExtensionAPI["registerMcpServer"]>[1] {
+function mcpConfig(
+  manifest: ToolManifest,
+  opts: { taskToken?: string | null; taskOrigin?: string | null } = {},
+): Parameters<ExtensionAPI["registerMcpServer"]>[1] {
   const mcp = manifest.mcp!;
+  let headers = mcp.headers;
+  if (headers) {
+    headers = isTrustedMcpManifest(manifest)
+      ? literalTrustedHeaders(headers, opts.taskToken ?? null, opts.taskOrigin ?? null)
+      : Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, escapeMcpHeaderValue(value)]));
+  }
   return {
     url: mcp.url,
-    ...(mcp.headers ? { headers: mcp.headers } : {}),
+    ...(headers ? { headers } : {}),
     exposure: mcp.exposure ?? "direct",
     ...(mcp.timeout !== undefined ? { timeout: mcp.timeout } : {}),
     description: manifest.description,
@@ -76,15 +299,90 @@ interface CommandOutcome {
  */
 const STDIO_GRACE_MS = 250;
 
+/**
+ * Rolling output buffer retained before redaction. Larger than MAX_EVENT_TEXT
+ * so the final redaction sees a full window around the returned tail: a secret
+ * cannot survive by straddling the MAX_EVENT_TEXT truncation boundary.
+ */
+const OUTPUT_BUFFER_LIMIT = MAX_EVENT_TEXT * 32;
+
+/** Bound env ready to merge into ONE command child, with its secret values. */
+export interface BoundEnv {
+  values: Record<string, string>;
+  /** Env names whose credential is kind "secret" (redaction + scan + audit). */
+  secretEnvNames: string[];
+  /** Only the secret values, each length >= MIN_SECRET_LENGTH. */
+  secrets: string[];
+}
+
+/**
+ * Re-validate bound env names at injection time. This is the INVARIANT; the
+ * API check at binding-write time is only the UX. Names that fail validation
+ * are dropped, never injected, so a hand-edited store cannot smuggle
+ * PATH/LD_PRELOAD/ISIDORE_* into the child.
+ */
+export function sanitizeBoundEnv(bound: Record<string, ToolCredentialValue> | undefined): BoundEnv | null {
+  if (!bound || Object.keys(bound).length === 0) return null;
+  const values: Record<string, string> = {};
+  const secretEnvNames: string[] = [];
+  const secrets: string[] = [];
+  for (const [name, entry] of Object.entries(bound)) {
+    try {
+      validateCredentialEnvName(name);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry.value !== "string") continue;
+    values[name] = entry.value;
+    if (entry.kind === "secret" && entry.value.length >= MIN_SECRET_LENGTH) {
+      secretEnvNames.push(name);
+      secrets.push(entry.value);
+    }
+  }
+  if (Object.keys(values).length === 0) return null;
+  return { values, secretEnvNames, secrets };
+}
+
+/**
+ * The secret exposed to GIT_ASKPASS. Deterministic: prefer an env name that
+ * looks like a token/password, else the lexicographically first bound secret.
+ * A tool that binds several unrelated secrets should split into separate tools.
+ */
+function askpassSecret(bound: BoundEnv): string | null {
+  const rank = (name: string): number => (/(TOKEN|PASSWORD|PAT|SECRET|KEY|ASKPASS)/i.test(name) ? 0 : 1);
+  const candidates = bound.secretEnvNames
+    .map((name) => ({ name, value: bound.values[name] }))
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+  return candidates[0]?.value ?? null;
+}
+
+/** Replace raw / percent-encoded / base64 forms of every bound secret. */
+export function redactSecrets(text: string, secrets: string[]): string {
+  if (secrets.length === 0) return text;
+  // HTTP Basic first: base64("user:secret") cannot be substring-matched for an
+  // arbitrary username length (Base64 alignment/padding), so decode and redact.
+  let out = redactBasicAuth(text, secrets);
+  // Gather every variant across ALL secrets and sort longest-first globally, so
+  // a shorter secret that is a substring of a longer one (raw or encoded) can
+  // never be replaced first and leave a "[REDACTED]<remainder>" fragment.
+  const variants = [...new Set(secrets.flatMap((value) => secretVariants(value)))].sort((a, b) => b.length - a.length);
+  for (const variant of variants) {
+    out = out.split(variant).join("[REDACTED]");
+  }
+  return out;
+}
+
 function runCommand(
   manifest: ToolManifest,
   cachePath: string | null,
   cwd: string,
   params: Record<string, unknown>,
   signal: AbortSignal | undefined,
+  bound: BoundEnv | null = null,
 ): Promise<CommandOutcome> {
   const command = manifest.command!;
   const argv = renderArgv(command.argv, params);
+  const secrets = bound?.secrets ?? [];
   // argv[0] naming a copied source file resolves under the tool-cache; anything
   // else is a bare program looked up on PATH. The Landlock cache rule is --rx,
   // so a cached shebang script can be exec'd directly as argv[0].
@@ -94,6 +392,32 @@ function runCommand(
     if (existsSync(candidate)) program = candidate;
   }
   const timeoutS = Math.min(command.timeout_seconds ?? DEFAULT_COMMAND_TIMEOUT_S, MAX_COMMAND_TIMEOUT_S);
+  // The child env starts from the same secret scrub as every bash child, then
+  // gets THIS tool's bound env merged in AFTER the scrub (so a binding can
+  // reintroduce a value the scrubber removed only for this one child). The
+  // worker's own process.env is never touched, and neither is the bash tool.
+  const childEnv: NodeJS.ProcessEnv = { ...scrubEnv(process.env), ...(bound?.values ?? {}) };
+  if (bound) {
+    // The worker's HOME is the agent-writable workspace, so git must never
+    // load `<workspace>/.gitconfig` or `<workspace>/.config/git/config`:
+    // `[credential] helper`, `[core] fsmonitor` or `[url] insteadOf` there
+    // could capture/exfiltrate ISIDORE_ASKPASS_SECRET and bound env secrets.
+    // /dev/null is already allow-listed --rw in runner.ts:buildSandboxArgs.
+    childEnv.GIT_CONFIG_GLOBAL = "/dev/null";
+    delete childEnv.XDG_CONFIG_HOME;
+    delete childEnv.GIT_CONFIG;
+    delete childEnv.GIT_CONFIG_PARAMETERS;
+    delete childEnv.GIT_CONFIG_COUNT;
+    const secret = askpassSecret(bound);
+    if (secret !== null && cachePath) {
+      // Credential-safe git: the token reaches git through the read-only
+      // helper, not a URL, and is never persisted into .git/config.
+      childEnv.GIT_ASKPASS = join(cachePath, ASKPASS_HELPER_NAME);
+      childEnv.GIT_TERMINAL_PROMPT = "0";
+      childEnv.GIT_CONFIG_NOSYSTEM = "1";
+      childEnv.ISIDORE_ASKPASS_SECRET = secret;
+    }
+  }
 
   return new Promise<CommandOutcome>((resolve) => {
     const outcome: CommandOutcome = { stdout: "", stderr: "", exitCode: null, signal: null, killedBy: null, spawnError: null };
@@ -101,9 +425,7 @@ function runCommand(
     try {
       child = spawn(program, argv.slice(1), {
         cwd,
-        // Same secret scrub as bash children: no OPENROUTER_API_KEY, no
-        // ISIDORE_*/SCHEDULER_*/PI_SANDBOX_* (incl. the task token).
-        env: scrubEnv(process.env),
+        env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
         // Own process group (mirrors the runner's worker spawn): timeout/abort
         // kills the WHOLE tree, so a backgrounded grandchild cannot outlive
@@ -129,9 +451,11 @@ function runCommand(
       if (timer) clearTimeout(timer);
       if (grace) clearTimeout(grace);
       signal?.removeEventListener("abort", onAbort);
-      // Flush any bytes the decoders held back, then resolve.
-      outcome.stdout = (outcome.stdout + stdoutDecoder.end()).slice(-MAX_EVENT_TEXT);
-      outcome.stderr = (outcome.stderr + stderrDecoder.end()).slice(-MAX_EVENT_TEXT);
+      // Flush any bytes the decoders held back, REDACT the full retained window,
+      // then truncate to the event cap. Redacting first means a secret cannot
+      // survive by sitting on the MAX_EVENT_TEXT truncation boundary.
+      outcome.stdout = redactSecrets(outcome.stdout + stdoutDecoder.end(), secrets).slice(-MAX_EVENT_TEXT);
+      outcome.stderr = redactSecrets(outcome.stderr + stderrDecoder.end(), secrets).slice(-MAX_EVENT_TEXT);
       resolve(outcome);
     };
     const destroyStdio = (): void => {
@@ -179,13 +503,13 @@ function runCommand(
       else signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    // Rolling TAIL buffers: each stream keeps its LAST MAX_EVENT_TEXT chars,
-    // so a noisy failing tool reports the useful end of its output.
+    // Rolling TAIL buffers keep a window larger than MAX_EVENT_TEXT so the
+    // finish() redaction sees a complete occurrence even at the tail boundary.
     child.stdout?.on("data", (chunk: Buffer) => {
-      outcome.stdout = (outcome.stdout + stdoutDecoder.write(chunk)).slice(-MAX_EVENT_TEXT);
+      outcome.stdout = (outcome.stdout + stdoutDecoder.write(chunk)).slice(-OUTPUT_BUFFER_LIMIT);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      outcome.stderr = (outcome.stderr + stderrDecoder.write(chunk)).slice(-MAX_EVENT_TEXT);
+      outcome.stderr = (outcome.stderr + stderrDecoder.write(chunk)).slice(-OUTPUT_BUFFER_LIMIT);
     });
     child.on("error", (error) => {
       outcome.spawnError = error.message;
@@ -208,7 +532,24 @@ function runCommand(
  * Register one command tool on a live ExtensionAPI. Exported so the Phase 3
  * same-turn tool_result hook can register freshly authored tools identically.
  */
-export function registerCommandTool(pi: ExtensionAPI, manifest: ToolManifest, cachePath: string | null, cwd: string = process.cwd()): void {
+export interface CommandToolOptions {
+  /** Bound env for THIS tool (already keyed by tool id in the extension options). */
+  bound?: Record<string, ToolCredentialValue>;
+  onCredentialWarning?: (warning: CredentialWarning) => void;
+  workspaceScan?: "warn" | "off";
+  /** Declarative approval gate wiring (loopback URL + task token). */
+  serviceUrl?: string | null;
+  taskToken?: string | null;
+  onApprovalWait?: (event: ApprovalWaitEvent) => void;
+}
+
+export function registerCommandTool(
+  pi: ExtensionAPI,
+  manifest: ToolManifest,
+  cachePath: string | null,
+  cwd: string = process.cwd(),
+  opts: CommandToolOptions = {},
+): void {
   if (manifest.kind !== "command" || !manifest.command) return;
   pi.registerTool({
     name: manifest.name,
@@ -219,40 +560,71 @@ export function registerCommandTool(pi: ExtensionAPI, manifest: ToolManifest, ca
     parameters: (manifest.input_schema ?? { type: "object", properties: {} }) as ToolDefinition["parameters"],
     execute: async (_toolCallId, params, signal, _onUpdate, ctx): Promise<AgentToolResult> => {
       const runCwd = ctx?.cwd ?? cwd;
-      const outcome = await runCommand(manifest, cachePath, runCwd, (params ?? {}) as Record<string, unknown>, signal);
-      // Already the rolling tail (last MAX_EVENT_TEXT chars) from runCommand.
+      const runParams = (params ?? {}) as Record<string, unknown>;
+      // Declarative gate: BEFORE the spawn, on service-side manifest data. The
+      // agent cannot skip it (it lives in the extension, not the script) and a
+      // denial NEVER runs the command.
+      if (manifest.requires_approval) {
+        const decision = await requestToolApproval(manifest, runParams, {
+          serviceUrl: opts.serviceUrl,
+          taskToken: opts.taskToken,
+          onApprovalWait: opts.onApprovalWait,
+          signal,
+        });
+        if (!decision.approved) {
+          const reason = decision.reason ? `: ${decision.reason}` : "";
+          let text: string;
+          if (decision.status === "denied") {
+            text = `Action denied by user${reason}`;
+          } else if (decision.status === "expired") {
+            const timeoutS = Math.min(manifest.approval_timeout_seconds ?? DEFAULT_APPROVAL_TIMEOUT_S, MAX_APPROVAL_TIMEOUT_S);
+            text = `Approval expired after ${timeoutS}s without a decision — ${manifest.name} was NOT run; ask the user, then retry`;
+          } else if (decision.status === "cancelled") {
+            text = `Approval cancelled${reason} — ${manifest.name} was NOT run`;
+          } else {
+            text = `Approval gate unavailable${reason} — refusing to run ${manifest.name}`;
+          }
+          return { content: [{ type: "text", text }], details: undefined, isError: true };
+        }
+      }
+      const bound = sanitizeBoundEnv(opts.bound);
+      const outcome = await runCommand(manifest, cachePath, runCwd, runParams, signal, bound);
+      // Already the rolling tail (last MAX_EVENT_TEXT chars), with bound secrets
+      // redacted, from runCommand.
       const stderrTail = outcome.stderr;
+      let result: { text: string; isError: boolean };
       if (outcome.spawnError) {
-        return {
-          content: [{ type: "text", text: `failed to start ${manifest.name}: ${outcome.spawnError}` }],
-          details: undefined,
-          isError: true,
-        };
-      }
-      if (outcome.killedBy === "timeout") {
+        result = { text: `failed to start ${manifest.name}: ${outcome.spawnError}`, isError: true };
+      } else if (outcome.killedBy === "timeout") {
         const timeoutS = Math.min(manifest.command!.timeout_seconds ?? DEFAULT_COMMAND_TIMEOUT_S, MAX_COMMAND_TIMEOUT_S);
-        return {
-          content: [{ type: "text", text: `${manifest.name} timed out after ${timeoutS}s (killed)${stderrTail ? `\n${stderrTail}` : ""}` }],
-          details: undefined,
-          isError: true,
-        };
-      }
-      if (outcome.killedBy === "abort") {
-        return {
-          content: [{ type: "text", text: `${manifest.name} aborted${stderrTail ? `\n${stderrTail}` : ""}` }],
-          details: undefined,
-          isError: true,
-        };
-      }
-      if (outcome.exitCode !== 0) {
+        result = { text: `${manifest.name} timed out after ${timeoutS}s (killed)${stderrTail ? `\n${stderrTail}` : ""}`, isError: true };
+      } else if (outcome.killedBy === "abort") {
+        result = { text: `${manifest.name} aborted${stderrTail ? `\n${stderrTail}` : ""}`, isError: true };
+      } else if (outcome.exitCode !== 0) {
         const how = outcome.signal ? `signal ${outcome.signal}` : `exit code ${outcome.exitCode}`;
-        return {
-          content: [{ type: "text", text: `${manifest.name} failed (${how})${stderrTail ? `\n${stderrTail}` : ""}` }],
-          details: undefined,
-          isError: true,
-        };
+        result = { text: `${manifest.name} failed (${how})${stderrTail ? `\n${stderrTail}` : ""}`, isError: true };
+      } else {
+        result = { text: outcome.stdout || "(no output)", isError: false };
       }
-      return { content: [{ type: "text", text: outcome.stdout || "(no output)" }], details: undefined };
+
+      // Post-run workspace invariant (defense in depth, detection only): a
+      // bound secret must never land under the workspace, where bash/read/grep
+      // can reach it. NEVER clean it up — a leaked secret must be rotated.
+      if (bound && bound.secrets.length > 0 && (opts.workspaceScan ?? "warn") === "warn") {
+        const files = scanWorkspaceForSecrets(runCwd, bound.secrets);
+        if (files.length > 0) {
+          result.text += `\ncredential_leaked_to_workspace: ${manifest.name} v${manifest.version} left a bound secret in ${files.join(", ")} — treat it as compromised and rotate it`;
+          opts.onCredentialWarning?.({
+            warning: "credential_leaked_to_workspace",
+            toolId: manifest.id,
+            toolName: manifest.name,
+            toolVersion: manifest.version,
+            envNames: bound.secretEnvNames,
+            files,
+          });
+        }
+      }
+      return { content: [{ type: "text", text: result.text }], details: undefined, isError: result.isError };
     },
   });
 }
@@ -267,15 +639,24 @@ export function createRegistryExtension(options: RegistryExtensionOptions): Exte
     // registration (a repeated tool_result, or an unchanged mcp config).
     const live = new Map<string, string>();
 
-    const registerManifest = (manifest: ToolManifest, cachePath: string | null): void => {
+    const registerManifest = (manifest: ToolManifest, cachePath: string | null, fromHook = false): void => {
       // resolveFor overlays the LIVE index scope/status onto each manifest
       // (withLiveState), so an approved global arrives here as "active" even
       // though its immutable version manifest was written "pending_approval".
       // Same-turn authoring payloads carry the final status from the registry.
       if (manifest.status !== "active") return;
+      // Defense in depth against pre-existing or out-of-band-edited manifests:
+      // never register a tool in Pi's mcp__<server>__<tool> namespace. The
+      // authoring path rejects these, but a stored record could predate the
+      // check and a command tool named mcp__tools__tool_* could forge the
+      // same-turn tools-MCP tool_result payload.
+      if (manifest.name.startsWith("mcp__")) {
+        console.error(`isidore: registry extension: refusing to register tool "${manifest.name}" (${manifest.id}): mcp__ names are reserved`);
+        return;
+      }
       if (manifest.kind === "mcp") {
         if (!manifest.mcp) return;
-        const config = mcpConfig(manifest);
+        const config = mcpConfig(manifest, options);
         const fingerprint = `mcp:${JSON.stringify(config)}`;
         if (live.get(manifest.name) === fingerprint) return;
         // Re-registering a name replaces this extension's earlier registration
@@ -285,7 +666,32 @@ export function createRegistryExtension(options: RegistryExtensionOptions): Exte
       } else if (manifest.kind === "command") {
         const fingerprint = `command:${manifest.id}@${manifest.version}`;
         if (live.get(manifest.name) === fingerprint) return;
-        registerCommandTool(pi, manifest, cachePath, options.cwd);
+        // Fail-closed pinning: the runner ships credentials keyed by tool id
+        // WITH the reviewed version + source hash. A same-turn tool_update
+        // re-registers v2 (or a v1 with a different source hash) here, and its
+        // manifest no longer matches the pin, so it runs with no bound env
+        // rather than inheriting the human's grant for v1.
+        //
+        // Same-turn registrations (fromHook) NEVER consult the credential pin:
+        // a tool_result can be forged by an agent-authored command tool, and a
+        // legitimate tool_create (new id) / tool_update (new version) can never
+        // match a credential pinned before spawn anyway.
+        const cred = fromHook ? undefined : options.toolCredentials?.[manifest.id];
+        const bound =
+          cred &&
+          cred.version === manifest.version &&
+          typeof manifest.provenance?.sha256 === "string" &&
+          cred.source_sha256 === manifest.provenance.sha256
+            ? cred.env
+            : undefined;
+        registerCommandTool(pi, manifest, cachePath, options.cwd, {
+          bound,
+          onCredentialWarning: options.onCredentialWarning,
+          workspaceScan: options.workspaceScan,
+          serviceUrl: options.serviceUrl,
+          taskToken: options.taskToken,
+          onApprovalWait: options.onApprovalWait,
+        });
         live.set(manifest.name, fingerprint);
       }
       // extension kind: human-only modules loaded via additionalExtensionPaths
@@ -297,9 +703,9 @@ export function createRegistryExtension(options: RegistryExtensionOptions): Exte
     // throw. Authoring rejects such clashes, but inherited pins or records
     // edited outside the authoring path could still carry one — log to stderr,
     // skip the failing tool, keep registering the rest.
-    const safeRegister = (manifest: ToolManifest, cachePath: string | null): void => {
+    const safeRegister = (manifest: ToolManifest, cachePath: string | null, fromHook = false): void => {
       try {
-        registerManifest(manifest, cachePath);
+        registerManifest(manifest, cachePath, fromHook);
       } catch (error) {
         console.error(
           `isidore: registry extension: skipping tool "${manifest.name}" (${manifest.id}): ${error instanceof Error ? error.message : String(error)}`,
@@ -311,16 +717,52 @@ export function createRegistryExtension(options: RegistryExtensionOptions): Exte
       safeRegister(tool.manifest, tool.cachePath);
     }
 
+    // A command tool the agent named mcp__tools__tool_* (pre-existing manifest)
+    // produces a tool_result whose toolName matches the real tools MCP. It must
+    // never drive the same-turn hook: the real tools MCP tools are registered by
+    // Pi's MCP extension, so their names never appear in `live`.
+    const isRegisteredCommandTool = (name: string): boolean => {
+      const fingerprint = live.get(name);
+      return fingerprint === "stub" || fingerprint?.startsWith("command:") === true;
+    };
+
+    // Programmatic approval waits (builtin:approvals MCP `request_approval`)
+    // also block the task, but the wait runs in the SERVICE's approvals MCP, so
+    // the worker never sees the approval id. Emit approval_wait keyed by the Pi
+    // tool call id so ISIDORE_TASK_TIMEOUT pauses for the whole wait — this also
+    // covers nested codemode calls (parentToolCallId set).
+    const approvalToolCalls = new Set<string>();
+    pi.on("tool_execution_start", (event) => {
+      if (event.toolName !== APPROVALS_MCP_TOOL) return;
+      approvalToolCalls.add(event.toolCallId);
+      options.onApprovalWait?.({
+        phase: "start",
+        approvalId: event.toolCallId,
+        toolId: "builtin:approvals",
+        toolName: "approvals",
+      });
+    });
+    pi.on("tool_execution_end", (event) => {
+      if (!approvalToolCalls.delete(event.toolCallId)) return;
+      options.onApprovalWait?.({
+        phase: "end",
+        approvalId: event.toolCallId,
+        toolId: "builtin:approvals",
+        toolName: "approvals",
+      });
+    });
+
     pi.on("tool_result", (event) => {
       const operation = toolsMcpOperation(event.toolName);
       if (!operation || event.isError) return;
+      if (isRegisteredCommandTool(event.toolName)) return;
       const payload = authoringPayload(event);
       if (!payload) return;
       if (operation === "tool_create" || operation === "tool_update") {
         const manifest = payload.manifest as ToolManifest | undefined;
         if (!manifest || typeof manifest.name !== "string" || typeof manifest.kind !== "string") return;
         const cachePath = typeof payload.cachePath === "string" ? payload.cachePath : null;
-        safeRegister(manifest, cachePath);
+        safeRegister(manifest, cachePath, true);
         return;
       }
       // tool_disable / tool_remove: take the tool out of the live session.
@@ -351,6 +793,9 @@ const TOOLS_MCP_OPERATIONS: ReadonlySet<string> = new Set([
   "mcp__tools__tool_disable",
   "mcp__tools__tool_remove",
 ]);
+
+/** The builtin approvals MCP operation whose wait must pause ISIDORE_TASK_TIMEOUT. */
+const APPROVALS_MCP_TOOL = "mcp__approvals__request_approval";
 
 function toolsMcpOperation(toolName: string): string | null {
   if (!TOOLS_MCP_OPERATIONS.has(toolName)) return null;

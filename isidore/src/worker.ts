@@ -29,8 +29,10 @@ import {
   SettingsManager,
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
+import type { ToolCredentials } from "./credentials.ts";
 import { scrubEnv } from "./env-scrub.ts";
-import { createRegistryExtension } from "./registry-extension.ts";
+import { configureWorkerHttpDispatcher } from "./http-dispatcher.ts";
+import { createRegistryExtension, type ApprovalWaitEvent, type CredentialWarning } from "./registry-extension.ts";
 import type { ResolvedTool } from "./tools.ts";
 
 interface WorkerRequest {
@@ -44,6 +46,16 @@ interface WorkerRequest {
   tools?: ResolvedTool[];
   /** Uploaded images for this turn (base64 + MIME), delivered via stdin. */
   images?: Array<{ data: string; mimeType: string }>;
+  /** Bound credential/config env by tool id, delivered via stdin (never exec env). */
+  toolCredentials?: ToolCredentials;
+  /** Post-run workspace secret-scan mode (service env forwarded over stdin). */
+  credentialWorkspaceScan?: "warn" | "off";
+  /** Loopback isidore base URL for the declarative approval gate (stdin). */
+  serviceUrl?: string | null;
+  /** Task capability token, delivered via stdin (never the exec env). */
+  taskToken?: string | null;
+  /** Task origin, delivered via stdin (never the exec env). */
+  taskOrigin?: string | null;
 }
 
 /** Mirror the CLI's JSON-mode transformation: strip cumulative snapshots. */
@@ -106,6 +118,10 @@ function describeError(error: unknown): string {
 }
 
 async function main(): Promise<number> {
+  // Node 22 fetch aborts response-header waits after 300s; approvals may wait
+  // up to MAX_APPROVAL_TIMEOUT_S (600s). Install a longer-timeout dispatcher
+  // BEFORE any tool/MCP client is constructed.
+  configureWorkerHttpDispatcher();
   const request = await readRequest();
   const cwd = process.cwd();
   const agentDir = getAgentDir();
@@ -129,13 +145,18 @@ async function main(): Promise<number> {
   // env and is readable by in-worker tools). The env fallback is for direct /
   // dev invocation only. Capture the key into the ModelRuntime, then remove
   // any env copy BEFORE any tool or extension runs. Bash children are scrubbed
-  // again via spawnHook (defense in depth); ISIDORE_TASK_TOKEN/ORIGIN stay in
-  // this process's env because Pi expands them into the scheduler MCP headers.
+  // again via spawnHook (defense in depth). The task token/origin also arrive
+  // via stdin now and are injected as literals into trusted MCP configs, so no
+  // env copy is kept for Pi to expand.
   const openrouterKey = request.apiKey ?? process.env.OPENROUTER_API_KEY;
   if (openrouterKey) {
     await modelRuntime.setRuntimeApiKey("openrouter", openrouterKey);
   }
   delete process.env.OPENROUTER_API_KEY;
+  // Defense in depth for direct/dev invocation: the runner no longer sets
+  // these, and nothing expands them now that trusted configs carry literals.
+  delete process.env.ISIDORE_TASK_TOKEN;
+  delete process.env.ISIDORE_TASK_ORIGIN;
 
   let model: ReturnType<typeof resolveCliModel>["model"];
   let thinkingLevel: ReturnType<typeof resolveCliModel>["thinkingLevel"];
@@ -173,6 +194,36 @@ async function main(): Promise<number> {
         existsSync(join(tool.cachePath, tool.manifest.extension.entry)),
     )
     .map((tool) => join(tool.cachePath!, tool.manifest.extension!.entry));
+  // Phase 0 finding (codemode isolation), verified against the installed
+  // @earendil-works/pi-coding-agent 1.5.0 (the version this lockfile pins);
+  // the 1.7.0 global CLI install was checked too and agrees.
+  // createCodemodeExtension() does NOT evaluate agent-authored JS in this
+  // worker's main Node/V8 env, and does NOT spawn an OS process either. Each
+  // script runs in a dedicated node:worker_threads Worker hosting a QuickJS
+  // WebAssembly VM — a separate interpreter from V8, with no `process` global,
+  // no Node builtins and no shared memory except an explicit postMessage
+  // bridge. A fresh worker + VM is created per execution and terminated after.
+  // Witnesses: dist/extensions/codemode/index.js (registers only the tool),
+  // dist/extensions/codemode/execute.js (pi-codemode CodemodeSandbox; its
+  // CODEMODE_MEMORY_LIMIT_BYTES comment notes "the worker shares pi's process",
+  // the 256 MB cap existing because the worker lives in this OS process's
+  // wasm32 address space), @earendil-works/pi-codemode/dist/runtime/host.js
+  // (imports node:worker_threads Worker, NOT child_process), and
+  // dist/runtime/vm.js (never references process.env or a Node builtin).
+  // Design impact: codemode cannot read process.env (OPENROUTER_API_KEY,
+  // ISIDORE_TASK_TOKEN/ORIGIN), which closes the ${VAR}-MCP-header exfiltration
+  // path — MCP credentials must still go through the service-side proxy
+  // (docs/briefs/tool-plan.md section 1.3.2). Isolation is thread + VM level,
+  // not OS-process level, so it is defense in depth, not the security boundary.
+  const credentialWarning = (warning: CredentialWarning): void => {
+    // Additive JSONL record; the runner turns it into a task warning + audit.
+    process.stdout.write(`${JSON.stringify({ type: "credential_warning", ...warning })}\n`);
+  };
+  // Additive JSONL record: the runner pauses ISIDORE_TASK_TIMEOUT while an
+  // approval is pending, so a slow human never destroys in-flight work.
+  const approvalWait = (event: ApprovalWaitEvent): void => {
+    process.stdout.write(`${JSON.stringify({ type: "approval_wait", ...event })}\n`);
+  };
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -188,7 +239,19 @@ async function main(): Promise<number> {
           }),
         );
       },
-      createRegistryExtension({ tools, cwd }),
+      createRegistryExtension({
+        tools,
+        cwd,
+        toolCredentials: request.toolCredentials ?? {},
+        onCredentialWarning: credentialWarning,
+        workspaceScan: request.credentialWorkspaceScan ?? "warn",
+        // Declarative approval gate: loopback URL + capability token over
+        // stdin. Trusted builtin/proxy MCP headers receive the literal token.
+        serviceUrl: request.serviceUrl ?? null,
+        taskToken: request.taskToken ?? null,
+        taskOrigin: request.taskOrigin ?? null,
+        onApprovalWait: approvalWait,
+      }),
     ],
   });
   await resourceLoader.reload();

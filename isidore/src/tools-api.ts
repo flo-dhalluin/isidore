@@ -38,6 +38,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { deny, resolveAuth } from "./auth.ts";
+import type { CredentialStore } from "./credentials.ts";
 import { removeToolCacheCopies, stageToolCache } from "./tool-cache.ts";
 import type { TokenRegistry } from "./tokens.ts";
 import { withLiveState, type ResolvedTool, type ToolIndex, type ToolInput, type ToolKind, type ToolManifest, type ToolRegistry, type ToolScope, type ToolStatus } from "./tools.ts";
@@ -48,6 +49,11 @@ export interface ToolsApiOptions {
   /** Effective admin token (createApp's generated fallback included). */
   adminToken: string;
   toolCacheRoot: string;
+  /**
+   * Optional credential store: when present, DELETE /api/tools/:id
+   * garbage-collects the removed tool's orphaned binding (tool-plan §1.2.2).
+   */
+  credentials?: CredentialStore;
 }
 
 const SCOPES: ReadonlySet<string> = new Set(["task", "conversation", "global"]);
@@ -123,6 +129,9 @@ const CREATE_ARGS: ReadonlySet<string> = new Set([
   "scope",
   "exposure",
   "entry",
+  "required_credentials",
+  "requires_approval",
+  "approval_timeout_seconds",
 ]);
 
 export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): void {
@@ -151,6 +160,11 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
     }
     const input: ToolInput = { name: args.name as string, kind: kind as ToolKind, description: args.description as string };
     if (args.input_schema !== undefined) input.input_schema = args.input_schema as object;
+    if (args.required_credentials !== undefined) input.required_credentials = args.required_credentials as string[];
+    if (args.requires_approval !== undefined) input.requires_approval = args.requires_approval as boolean;
+    if (args.approval_timeout_seconds !== undefined) {
+      input.approval_timeout_seconds = args.approval_timeout_seconds as number;
+    }
     if (kind === "command") {
       input.command = {
         argv: args.argv as string[],
@@ -319,6 +333,22 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
     const id = (request.params as { id: string }).id;
     if (!registry.getIndex(id)) return reply.code(404).send({ error: `unknown tool: ${id}` });
     registry.remove(id);
+    // Garbage-collect an orphaned credential binding: the tool is gone, so the
+    // human grant no longer refers to anything and must not keep the
+    // credential pinned (tool-plan §1.2.2).
+    const binding = opts.credentials?.getBinding(id);
+    if (binding && opts.credentials) {
+      opts.credentials.deleteBinding(id);
+      opts.credentials.audit({
+        kind: "binding_delete",
+        actor: "admin",
+        tool_id: id,
+        tool_version: binding.version,
+        source_sha256: binding.source_sha256,
+        credential_keys: Object.values(binding.env),
+        note: "tool delete garbage collection",
+      });
+    }
     // Sweep EVERY conversation's cache copies (children may hold pinned ones).
     removeToolCacheCopies(toolCacheRoot, id);
     return reply.code(204).send();

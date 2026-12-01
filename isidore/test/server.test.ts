@@ -82,6 +82,8 @@ test("serves the UI, API and runs a task end to end", async () => {
     // Image upload UI controls are wired up in index.html.
     assert.match(index.body, /id="attach-btn"/);
     assert.match(index.body, /vision_models/);
+    // The approval Deny button has a matching danger style.
+    assert.match(index.body, /button\.danger \{ background: transparent; color: #c53030;/);
     // The logo doubles as the favicon; the asset is public (no token needed).
     assert.match(index.body, /<link rel="icon" type="image\/svg\+xml" href="\/loutre-tete.svg">/);
     assert.match(index.body, /<img class="logo" src="\/loutre-tete.svg"/);
@@ -908,6 +910,229 @@ test("image uploads fail closed with 503 when OpenRouter capabilities were never
       payload: { prompt: "look", uploads: [upload.id] },
     });
     assert.equal(created.statusCode, 503);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Phase 3: Web UI credentials/binding + pending approvals -----------------
+
+test("tools page exposes credential CRUD and the version-pinned binding review", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const { app } = await createApp(settingsFor(dir));
+  try {
+    const page = await app.inject({ method: "GET", url: "/tools", headers: adminAuth });
+    assert.equal(page.statusCode, 200);
+    // Credentials CRUD surface.
+    assert.match(page.body, /id="credentials"/);
+    assert.match(page.body, /id="cred-form"/);
+    assert.match(page.body, /\/api\/credentials/);
+    assert.match(page.body, /id="cred-kind"/);
+    // The binding form shows the exact source and provenance.sha256 inline.
+    assert.match(page.body, /required_credentials/);
+    assert.match(page.body, /provenance\.sha256/);
+    assert.match(page.body, /source_sha256/);
+    assert.match(page.body, /m\.command && m\.command\.files/);
+    // Stale bindings are loud and link to a version diff.
+    assert.match(page.body, /approved · v/);
+    assert.match(page.body, /review &amp; re-bind/);
+    assert.match(page.body, /data-diff/);
+    assert.match(page.body, /view version diff/);
+    // Resource-selection hints flag agent-chosen targets (section 1.2.3).
+    assert.match(page.body, /RESOURCE_HINTS/);
+    assert.match(page.body, /"repo", "org", "owner", "url", "host", "account", "project", "calendar"/);
+    assert.match(page.body, /pinning it as <code>config<\/code>/);
+    // A force-deleted bound credential is surfaced, not silently replaced by
+    // "(choose credential)", and marked so it cannot be re-submitted.
+    assert.match(page.body, /deleted \/ missing/);
+    assert.match(page.body, /no longer exists/);
+    assert.match(page.body, /data-orphaned/);
+    // Like the other UI pages, no server-side data (token) is injected.
+    assert.ok(!page.body.includes(ADMIN));
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("task and index pages poll pending approvals and mark agent summaries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const { app } = await createApp(settingsFor(dir));
+  try {
+    for (const url of ["/", "/tasks/t_abc"] as const) {
+      const page = await app.inject({ method: "GET", url, headers: adminAuth });
+      assert.equal(page.statusCode, 200, url);
+      assert.match(page.body, /id="approvals"/, url);
+      assert.match(page.body, /\/api\/approvals/, url);
+      assert.match(page.body, /data-approve=/, url);
+      assert.match(page.body, /data-deny=/, url);
+      // Agent-authored summaries must render the untrusted marker.
+      assert.match(page.body, /not verified by isidore/, url);
+      assert.match(page.body, /summary_source/, url);
+    }
+    // The task page scopes the poll to its own conversation.
+    const taskPage = await app.inject({ method: "GET", url: "/tasks/t_abc", headers: adminAuth });
+    assert.match(taskPage.body, /status=pending&root_id=/);
+    // The index page polls every pending approval.
+    const indexPage = await app.inject({ method: "GET", url: "/", headers: adminAuth });
+    assert.match(indexPage.body, /api\/approvals\?status=pending/);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("credential CRUD, version-pinned binding, stale detection and approval resolution flow end to end", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  try {
+    // 1. Store a secret and a config value through the credentials API.
+    const secret = "hunter2hunter2";
+    const putSecret = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/github_token",
+      headers: adminAuth,
+      payload: { value: secret, kind: "secret", description: "fine-grained PAT" },
+    });
+    assert.equal(putSecret.statusCode, 200, putSecret.body);
+    const putConfig = await app.inject({
+      method: "PUT",
+      url: "/api/credentials/github_repo",
+      headers: adminAuth,
+      payload: { value: "acme/widgets", kind: "config" },
+    });
+    assert.equal(putConfig.statusCode, 200, putConfig.body);
+
+    // 2. The list masks the secret and reports config values + bound_to.
+    const list = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+    assert.equal(list.statusCode, 200);
+    assert.equal(list.body.includes(secret), false, "secret plaintext never returned to the UI");
+    const byKey = Object.fromEntries(list.json().credentials.map((c: any) => [c.key, c]));
+    assert.equal(byKey.github_token.kind, "secret");
+    assert.equal(byKey.github_token.hasValue, true);
+    assert.equal(byKey.github_token.value, undefined);
+    assert.equal(byKey.github_repo.value, "acme/widgets");
+
+    // 3. Author a command tool that requests the credential and declares an
+    //    agent-selectable resource parameter ("repo").
+    const task = await makeTask(app, "author a sync tool");
+    const token = tokens.issue(task);
+    const author = await app.inject({
+      method: "POST",
+      url: "/mcp/tools",
+      headers: bearer(token),
+      payload: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "tool_create",
+          arguments: {
+            name: "github_sync",
+            kind: "command",
+            description: "sync a private repo",
+            input_schema: { type: "object", properties: { repo: { type: "string" }, title: { type: "string" } } },
+            argv: ["echo", "{{title}}"],
+            files: { "run.sh": "#!/bin/sh\necho \"$GITHUB_TOKEN\"\n" },
+            required_credentials: ["GITHUB_TOKEN"],
+          },
+        },
+      },
+    });
+    assert.equal(author.statusCode, 200, author.body);
+    const tool = author.json().result.structuredContent.manifest;
+    assert.deepEqual(tool.required_credentials, ["GITHUB_TOKEN"]);
+
+    // The tool list (what the UI renders) carries the source and hash inline.
+    const tools = await app.inject({ method: "GET", url: "/api/tools", headers: adminAuth });
+    const entry = tools.json().tools.find((t: any) => t.index.id === tool.id);
+    assert.ok(entry, "authored tool missing from /api/tools");
+    assert.ok(entry.manifest.command.files["run.sh"]);
+    assert.match(entry.manifest.provenance.sha256, /^[0-9a-f]{64}$/);
+
+    // 4. Bind at the reviewed version (1). A moved tool must 409.
+    const wrong = await app.inject({
+      method: "PUT",
+      url: `/api/tools/${tool.id}/credentials`,
+      headers: adminAuth,
+      payload: { expected_version: 2, env: { GITHUB_TOKEN: "github_token" } },
+    });
+    assert.equal(wrong.statusCode, 409);
+    const bind = await app.inject({
+      method: "PUT",
+      url: `/api/tools/${tool.id}/credentials`,
+      headers: adminAuth,
+      payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token", GITHUB_REPO: "github_repo" }, note: "reviewed run.sh" },
+    });
+    assert.equal(bind.statusCode, 200, bind.body);
+    const fresh = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(fresh.json().stale, false);
+    assert.equal(fresh.json().binding.version, 1);
+    assert.equal(fresh.json().binding.source_sha256, entry.manifest.provenance.sha256);
+
+    // The bound credential now reports the tool in bound_to.
+    const boundList = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+    const tokenMeta = boundList.json().credentials.find((c: any) => c.key === "github_token");
+    assert.ok(tokenMeta.bound_to.some((b: any) => b.tool_id === tool.id && b.version === 1));
+
+    // 5. The agent publishes v2: the binding is orphaned, not inherited.
+    const updated = await app.inject({
+      method: "POST",
+      url: "/mcp/tools",
+      headers: bearer(token),
+      payload: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "tool_update", arguments: { id: tool.id, description: "v2" } } },
+    });
+    assert.equal(updated.json().result.structuredContent.manifest.version, 2);
+    const stale = await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(stale.json().stale, true);
+    assert.equal(stale.json().current_version, 2);
+    assert.equal(stale.json().binding.version, 1);
+    // The version-diff link target is reachable: the bound manifest is served.
+    const boundManifest = await app.inject({ method: "GET", url: `/api/tools/${tool.id}?version=1`, headers: adminAuth });
+    assert.equal(boundManifest.statusCode, 200);
+    assert.equal(boundManifest.json().manifest.version, 1);
+    assert.ok(boundManifest.json().manifest.command.files["run.sh"]);
+
+    // 6. Audit log records the human binding, keys only.
+    const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    assert.equal(audit.statusCode, 200);
+    const bindingEntry = audit.json().entries.find((e: any) => e.kind === "binding_put" && e.tool_id === tool.id);
+    assert.ok(bindingEntry, "binding_put missing from the audit log");
+    assert.deepEqual(bindingEntry.credential_keys.sort(), ["github_repo", "github_token"]);
+    assert.equal(JSON.stringify(audit.json()).includes(secret), false, "audit log never stores values");
+
+    // 7. An agent-authored approval surfaces as pending for the UI, and only
+    //    the admin can resolve it (task token self-approval => 401).
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/approvals",
+      headers: bearer(token),
+      payload: { summary: "open a PR titled docs", summary_source: "agent", tool_name: "github_open_pr", tool_version: 2, args: { title: "docs" } },
+    });
+    assert.equal(created.statusCode, 201, created.body);
+    const approval = created.json().approval;
+    assert.equal(approval.summary_source, "agent");
+    assert.equal(approval.task_id, task.id);
+
+    const pending = await app.inject({ method: "GET", url: "/api/approvals?status=pending", headers: adminAuth });
+    assert.equal(pending.statusCode, 200);
+    assert.ok(pending.json().approvals.some((a: any) => a.id === approval.id));
+
+    for (const action of ["approve", "deny"] as const) {
+      const refused = await app.inject({ method: "POST", url: `/api/approvals/${approval.id}/${action}`, headers: bearer(token), payload: {} });
+      assert.equal(refused.statusCode, 401, `task token must not ${action}`);
+    }
+    const approved = await app.inject({ method: "POST", url: `/api/approvals/${approval.id}/approve`, headers: adminAuth, payload: {} });
+    assert.equal(approved.statusCode, 200);
+    assert.equal(approved.json().status, "approved");
+    assert.equal((await app.inject({ method: "GET", url: "/api/approvals?status=pending", headers: adminAuth })).json().approvals.length, 0);
+
+    // 8. Unbinding removes the grant.
+    const unbind = await app.inject({ method: "DELETE", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
+    assert.equal(unbind.statusCode, 204);
+    assert.equal((await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth })).json().binding, null);
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });
