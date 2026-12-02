@@ -117,11 +117,11 @@
 </form>
 
 <script>
+{% include "_auth.js" %}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const TOKEN = new URLSearchParams(location.search).get("token") || "";
 const ROOT = decodeURIComponent(location.pathname.replace(/^\/tasks\//, "").replace(/\/+$/, ""));
-if (TOKEN) { $("back").href = "/?token=" + encodeURIComponent(TOKEN); }
+if (TOKEN) { $("back").href = "/"; }
 
 async function api(path, opts) {
   const headers = {"Content-Type": "application/json"};
@@ -313,11 +313,10 @@ function fmtBytes(bytes) {
 function artifactList(task) {
   const artifacts = Array.isArray(task.artifacts) ? task.artifacts : [];
   if (!artifacts.length) return "";
-  const query = TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
   return `<div class="artifacts">
     <span class="who">files</span>
     <div class="artifact-rows">${artifacts.map((a) => `
-      <a class="artifact" href="/api/tasks/${encodeURIComponent(task.id)}/artifacts/${encodeURIComponent(a.id)}${query}" download="${esc(a.name)}">
+      <a class="artifact" href="/api/tasks/${encodeURIComponent(task.id)}/artifacts/${encodeURIComponent(a.id)}" download="${esc(a.name)}">
         <span class="artifact-name">${esc(a.name)}</span>
         <span class="artifact-meta">${esc(fmtBytes(a.size))}${a.description ? " · " + esc(a.description) : ""}</span>
       </a>`).join("")}</div>
@@ -328,9 +327,8 @@ function artifactList(task) {
 function uploadList(task) {
   const uploads = Array.isArray(task.uploads) ? task.uploads : [];
   if (!uploads.length) return "";
-  const query = TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
   return `<div class="uploads">${uploads.map((u) => {
-    const src = `/api/tasks/${encodeURIComponent(task.id)}/uploads/${encodeURIComponent(u.id)}${query}`;
+    const src = `/api/tasks/${encodeURIComponent(task.id)}/uploads/${encodeURIComponent(u.id)}`;
     return `<a class="upload-thumb" href="${src}" target="_blank" rel="noopener" title="${esc(u.name)} (${esc(fmtBytes(u.size))})">
       <img src="${src}" alt="${esc(u.name)}" loading="lazy">
     </a>`;
@@ -469,7 +467,7 @@ $("delete").onclick = async () => {
   if (!confirm("Delete this conversation and its workspace?")) return;
   try {
     await api("/api/tasks/" + encodeURIComponent(ROOT), {method: "DELETE"});
-    location.href = "/" + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
+    location.href = "/";
   } catch (e) { alert(e.message); }
 };
 
