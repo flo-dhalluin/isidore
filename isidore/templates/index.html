@@ -121,10 +121,10 @@
 </div>
 
 <script>
+{% include "_auth.js" %}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const TOKEN = new URLSearchParams(location.search).get("token") || "";
-if (TOKEN) { $("tools-link").href = "/tools?token=" + encodeURIComponent(TOKEN); }
+if (TOKEN) { $("tools-link").href = "/tools"; }
 let scheduler = false;
 let modelPicker = null;
 let visionModels = new Set();
@@ -266,7 +266,7 @@ async function api(path, opts) {
 }
 
 function openTask(id) {
-  location.href = "/tasks/" + encodeURIComponent(id) + (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
+  location.href = "/tasks/" + encodeURIComponent(id);
 }
 
 const busy = (status) => status === "queued" || status === "running";

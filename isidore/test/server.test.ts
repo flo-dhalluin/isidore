@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server.ts";
+import { TOKEN_COOKIE } from "../src/auth.ts";
 import { tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, type Settings } from "../src/config.ts";
 import { MAX_UPLOAD_BYTES } from "../src/limits.ts";
 import { ModelCapabilities } from "../src/model-capabilities.ts";
@@ -225,6 +226,16 @@ test("admin token via Bearer and ?token=; ?token= is admin-only", async () => {
     assert.equal((await app.inject({ method: "GET", url: `/tools?token=${taskToken}` })).statusCode, 401);
     assert.equal((await app.inject({ method: "GET", url: `/?token=${ADMIN}` })).statusCode, 200);
     assert.equal((await app.inject({ method: "GET", url: `/tools?token=${ADMIN}` })).statusCode, 200);
+
+    // The client-side session cookie (set by the UI on first load) authenticates
+    // subsequent requests without the token in the URL; it is admin-only.
+    const cookie = { cookie: `${TOKEN_COOKIE}=${encodeURIComponent(ADMIN)}` };
+    assert.equal((await app.inject({ method: "GET", url: "/api/info", headers: cookie })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: "/", headers: cookie })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: `/tasks/${task.id}`, headers: cookie })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: "/tools", headers: cookie })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: "/api/info", headers: { cookie: `${TOKEN_COOKIE}=wrong` } })).statusCode, 401);
+    assert.equal((await app.inject({ method: "GET", url: "/api/info", headers: { cookie: `${TOKEN_COOKIE}=${encodeURIComponent(taskToken)}` } })).statusCode, 401);
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });
