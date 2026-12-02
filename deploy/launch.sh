@@ -21,6 +21,9 @@
 #   OPENROUTER_KEY_FILE=~/keys/or.key LETSENCRYPT_EMAIL=me@flal.net ./launch.sh
 #   SSH_TARGET=2001:db8:...:cc ./launch.sh   # bypass DNS / use the raw IPv6
 #   ISIDORE_IMAGE_TAG=v1.2.3 ./launch.sh     # pin a published image tag (default: latest)
+#   ISIDORE_TOKEN=... ./launch.sh             # pin the admin token across redeploys (unset = generated)
+# Or put any override in a local .env next to this script (KEY=VALUE lines,
+# sourced before the defaults; never shipped to the host).
 #
 # Telegram (optional): point TELEGRAM_TOKEN_FILE at a 0600 file holding the
 # BotFather token and set TELEGRAM_CHATS to the comma-separated allow-list
@@ -36,6 +39,18 @@
 # token. Unset = long polling (no public endpoint needed).
 
 set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Optional local .env (KEY=VALUE lines), loaded before the config defaults so
+# it can override anything (e.g. ISIDORE_TOKEN). Never shipped to the host: the
+# repo tar excludes ./.env. Values are sourced, so quote them like shell code.
+if [ -f "$REPO_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$REPO_DIR/.env"
+  set +a
+fi
 
 # ------------------------------------------------------------------- config ---
 SERVER_NAME=${SERVER_NAME:-isidore}
@@ -58,7 +73,6 @@ PI_WEB_PACKAGE=${PI_WEB_PACKAGE:-}    # empty => pi-web-access
 ISIDORE_IMAGE_REGISTRY=${ISIDORE_IMAGE_REGISTRY:-ghcr.io/flo-dhalluin}
 ISIDORE_IMAGE_TAG=${ISIDORE_IMAGE_TAG:-latest}
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLOUD_INIT="$REPO_DIR/cloud-config-scw-ipv6.yaml"
 ssh_host="$SSH_USER@$SSH_TARGET"
 
@@ -249,6 +263,8 @@ PI_GID=$PGID
 ISIDORE_STATE=$STATE/isidore
 SCHEDULER_STATE=$STATE/scheduler
 PI_WEB_PACKAGE=$PI_WEB_PACKAGE
+# Pin the admin token across redeploys; unset => isidore generates one at startup.
+ISIDORE_TOKEN=${ISIDORE_TOKEN:-}
 ISIDORE_TELEGRAM_TOKEN_FILE=$TELEGRAM_TOKEN_ENV
 ISIDORE_TELEGRAM_CHATS=$TELEGRAM_CHATS
 ISIDORE_TELEGRAM_WEBHOOK_URL=$TELEGRAM_WEBHOOK_URL
