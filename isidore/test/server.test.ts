@@ -1022,6 +1022,14 @@ test("task and index pages poll pending approvals and mark agent summaries", asy
     // The task page scopes the poll to its own conversation.
     const taskPage = await app.inject({ method: "GET", url: "/tasks/t_abc", headers: adminAuth });
     assert.match(taskPage.body, /status=pending&root_id=/);
+    // Issue #37: the approval strip sits at the BOTTOM of the conversation
+    // view, just above the input box — after the transcript, before the
+    // composer form, never on top.
+    const turnsAt = taskPage.body.indexOf('id="turns"');
+    const approvalsAt = taskPage.body.indexOf('id="approvals"');
+    const formAt = taskPage.body.indexOf('<form id="ask">');
+    assert.ok(turnsAt !== -1 && approvalsAt !== -1 && formAt !== -1);
+    assert.ok(turnsAt < approvalsAt && approvalsAt < formAt, "approvals must render between the transcript and the input box");
     // The index page polls every pending approval.
     const indexPage = await app.inject({ method: "GET", url: "/", headers: adminAuth });
     assert.match(indexPage.body, /api\/approvals\?status=pending/);

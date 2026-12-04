@@ -73,7 +73,11 @@
   button:disabled { opacity: .5; cursor: default; }
   .hint { color: var(--muted); font-size: .8rem; margin-top: .4rem; }
   .warn { color: #b7791f; font-size: .8rem; margin: .4rem 0 0; }
-  /* Pending out-of-band approvals, polled while the task runs. */
+  /* Pending out-of-band approvals, polled while the task runs. Docked at the
+     bottom of the conversation view, just above the input box (issue #37),
+     so a request is always visible without scrolling the transcript. */
+  .approvals { max-width: 860px; width: 100%; box-sizing: border-box; margin: 0 auto;
+               padding: .8rem 1rem 0; display: grid; gap: .6rem; max-height: 40dvh; overflow: auto; }
   .approvals:empty { display: none; }
   .approval { border: 1px solid #b7791f; border-left: 3px solid #b7791f; padding: .7rem .8rem;
               background: rgba(183,121,31,.08); }
@@ -107,9 +111,10 @@
 </header>
 
 <main><div class="inner">
-  <div id="approvals" class="approvals"></div>
   <div id="turns"><p class="empty">Loading…</p></div>
 </div></main>
+
+<div id="approvals" class="approvals"></div>
 
 <form id="ask">
   <div class="composer">
