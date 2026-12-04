@@ -342,6 +342,50 @@ test("approve re-checks name collisions: same name and -/_ normalization => 409"
   }
 });
 
+test("bodyless admin actions accept Content-Type: application/json with an empty body (issue #38)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    // The UI's fetch helper always sets Content-Type: application/json, even
+    // when it sends no body (delete/reject/disable/enable, approve without
+    // expected_version). Fastify's stock parser 400s that combination.
+    const jsonNoBody = { ...adminAuth, "content-type": "application/json" };
+    const manifest = await author(app, owner.token, "ui-managed");
+
+    const disabled = await app.inject({ method: "POST", url: `/api/tools/${manifest.id}/disable`, headers: jsonNoBody });
+    assert.equal(disabled.statusCode, 200);
+    assert.equal(disabled.json().index.status, "disabled");
+    const enabled = await app.inject({ method: "POST", url: `/api/tools/${manifest.id}/enable`, headers: jsonNoBody });
+    assert.equal(enabled.statusCode, 200);
+    assert.equal(enabled.json().index.status, "active");
+
+    // Promotion approval with an empty body (no expected_version) works too.
+    await call(app, owner.token, "tool_request_promotion", { id: manifest.id, reason: "share it" });
+    const approved = await app.inject({ method: "POST", url: `/api/tools/${manifest.id}/approve`, headers: jsonNoBody });
+    assert.equal(approved.statusCode, 200);
+    assert.equal(approved.json().index.status, "active");
+    assert.equal(approved.json().index.scope, "global");
+
+    // Malformed JSON is still a 400, not a 500.
+    const badJson = await app.inject({ method: "POST", url: `/api/tools/${manifest.id}/rollback`, headers: jsonNoBody, payload: "{not json" });
+    assert.equal(badJson.statusCode, 400);
+
+    const deleted = await app.inject({ method: "DELETE", url: `/api/tools/${manifest.id}`, headers: jsonNoBody });
+    assert.equal(deleted.statusCode, 204);
+    assert.equal(new ToolRegistry(toolsDir(settings), {}).getIndex(manifest.id), undefined);
+
+    // Routes that REQUIRE a body still reject an empty one with a clear 400.
+    const create = await app.inject({ method: "POST", url: "/api/tools", headers: jsonNoBody });
+    assert.equal(create.statusCode, 400);
+    assert.match(create.json().error, /JSON object/);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("reject disables a pending tool, keeps scope + owner; creator can re-promote", async () => {
   const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
   const settings = settingsFor(dir);
