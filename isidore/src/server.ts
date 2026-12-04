@@ -146,6 +146,22 @@ export async function createApp(
 
   const app = Fastify({ logger: true });
 
+  // The web UI's fetch helper always sends Content-Type: application/json,
+  // even for bodyless requests (tool delete/reject/disable/enable, task
+  // cancel, credential delete...). Fastify's stock JSON parser answers an
+  // empty body with 400 (FST_ERR_CTP_EMPTY_JSON_BODY), which broke those UI
+  // actions (issue #38). Treat an empty JSON body as "no body" instead —
+  // every route already validates whether it needs one. Non-empty bodies
+  // keep the stock secure parse, prototype-poisoning guards included.
+  const defaultJsonParser = app.getDefaultJsonParser("error", "error");
+  app.addContentTypeParser<string>("application/json", { parseAs: "string" }, (request, body, done) => {
+    if (body.length === 0) {
+      done(null, undefined);
+      return;
+    }
+    defaultJsonParser(request, body, done);
+  });
+
   for (const mime of [...ALLOWED_IMAGE_MIMES, "application/octet-stream"]) {
     app.addContentTypeParser(mime, { parseAs: "buffer" }, (_request, body, done) => {
       done(null, body);
