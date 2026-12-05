@@ -550,7 +550,7 @@ export class Runner {
    */
   private resolveBinding(
     manifest: ToolManifest,
-  ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string } | null {
+  ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string; incomplete?: boolean } | null {
     if (!this.credentials) return null;
     const credentials = this.credentials;
     const index = this.registry?.getIndex(manifest.id);
@@ -566,7 +566,7 @@ export class Runner {
       if (direct.source_sha256 !== manifest.provenance.sha256) {
         return { binding: direct, reason: "source hash no longer matches the reviewed version" };
       }
-      return this.buildValues(direct, credentials);
+      return this.buildValues(direct, credentials, manifest);
     }
     // 2. Collection fallback: only for a member of a bound collection.
     if (!index?.collection_id) return null;
@@ -597,14 +597,27 @@ export class Runner {
     // keeps its exact-version invariant.
     grant.version = pinned.version;
     grant.source_sha256 = pinned.source_sha256;
-    return this.buildValues(grant, credentials);
+    return this.buildValues(grant, credentials, manifest);
   }
 
-  /** Build the env values for a resolved grant, fail-closed on a missing key. */
+  /**
+   * Build the env values for a resolved grant, fail-closed on a missing key.
+   * Coverage check first (issue #42): a grant that omits an env name the tool
+   * declares in required_credentials is INCOMPLETE — dropped with a reason
+   * naming every gap, never shipped as a silently partial environment. This
+   * applies to direct per-tool bindings and collection grants alike: the
+   * member manifest's declaration is the invariant, not the collection's
+   * (possibly under-declared) required_credentials list.
+   */
   private buildValues(
     binding: ResolvedBinding,
     credentials: CredentialStore,
-  ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string } {
+    manifest: ToolManifest,
+  ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string; incomplete?: boolean } {
+    const missing = (manifest.required_credentials ?? []).filter((name) => !(name in binding.env));
+    if (missing.length > 0) {
+      return { binding, reason: `grant does not cover required env: ${missing.join(", ")}`, incomplete: true };
+    }
     const values: Record<string, ToolCredentialValue> = {};
     for (const [name, key] of Object.entries(binding.env)) {
       const record = credentials.get(key);
@@ -617,14 +630,23 @@ export class Runner {
   /**
    * Loud fail-closed drop: task warning + append-only audit entry. A
    * collection-sourced drop also records the collection id + reviewed revision
-   * (never values), so the audit shows which grant went stale.
+   * (never values), so the audit shows which grant went stale. An INCOMPLETE
+   * grant (issue #42: the env map omits a declared required name) gets its own
+   * kind so operators can tell "stale" from "under-declared".
    */
-  private dropBinding(binding: ResolvedBinding, manifest: ToolManifest, reason: string, warnings: string[]): void {
+  private dropBinding(
+    binding: ResolvedBinding,
+    manifest: ToolManifest,
+    reason: string,
+    warnings: string[],
+    incomplete = false,
+  ): void {
+    const label = incomplete ? "credential_binding_incomplete" : "credential_binding_stale";
     warnings.push(
-      `credential_binding_stale: ${manifest.name} (${manifest.id}) v${manifest.version} — ${reason}; credentials dropped`,
+      `${label}: ${manifest.name} (${manifest.id}) v${manifest.version} — ${reason}; credentials dropped`,
     );
     this.credentials?.audit({
-      kind: "binding_stale_drop",
+      kind: incomplete ? "binding_incomplete_drop" : "binding_stale_drop",
       actor: "system",
       tool_id: manifest.id,
       tool_version: manifest.version,
@@ -653,7 +675,7 @@ export class Runner {
       const resolvedBinding = this.resolveBinding(manifest);
       if (!resolvedBinding) continue;
       if ("reason" in resolvedBinding) {
-        this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings);
+        this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings, resolvedBinding.incomplete === true);
         continue;
       }
       if (Object.keys(resolvedBinding.values).length > 0) {
@@ -685,7 +707,7 @@ export class Runner {
       const resolvedBinding = this.resolveBinding(manifest);
       if (!resolvedBinding) continue;
       if ("reason" in resolvedBinding) {
-        this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings);
+        this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings, resolvedBinding.incomplete === true);
         continue;
       }
       const boundNames = new Set(Object.keys(resolvedBinding.binding.env));

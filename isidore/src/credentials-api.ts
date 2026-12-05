@@ -50,6 +50,16 @@ function positiveInt(raw: unknown): number | null {
   return raw;
 }
 
+/**
+ * Coverage gaps (issue #42): env names a manifest/collection declares in
+ * required_credentials but the submitted grant omits. Non-blocking — partial
+ * grants are legitimate (e.g. read-only members) — but the omission must be
+ * visible at bind time, not only as a runtime failure.
+ */
+function coverageGaps(required: string[] | undefined, env: Record<string, unknown>): string[] {
+  return (required ?? []).filter((name) => !(name in env));
+}
+
 /** A binding is stale when the tool moved past the reviewed version, was removed, or its source changed. */
 function bindingStale(binding: CredentialBinding, index: ToolIndex | undefined, registry: ToolRegistry): boolean {
   if (!index || index.current_version !== binding.version) return true;
@@ -256,6 +266,10 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
     if (note !== undefined && typeof note !== "string") return reply.code(400).send({ error: "note must be a string" });
     const manifest = registry.get(id, expectedVersion);
     if (!manifest) return reply.code(409).send({ error: `tool ${id} has no readable version ${expectedVersion}` });
+    // Non-blocking coverage warnings (issue #42): stored alongside the binding
+    // and rendered on the card so the omission is visible at approval time.
+    const gaps = coverageGaps(manifest.required_credentials, env as Record<string, unknown>);
+    const warnings = gaps.length > 0 ? [`grant does not cover required env: ${gaps.join(", ")}`] : [];
     const binding: CredentialBinding = {
       tool_id: id,
       version: expectedVersion,
@@ -264,6 +278,7 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
       bound_by: "human",
       bound_at: utcnow(),
       ...(note !== undefined ? { note } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
     try {
       // Validate env names first: this is the UX-layer check that names the
@@ -273,6 +288,7 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
         if (typeof key !== "string" || key === "") throw new Error(`env "${name}" must name a credential key`);
       }
       const stored = credentials.putBinding(binding);
+      const auditNote = [note, gaps.length > 0 ? `incomplete grant: missing ${gaps.join(", ")}` : undefined].filter(Boolean).join("; ");
       credentials.audit({
         kind: "binding_put",
         actor: "admin",
@@ -280,9 +296,9 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
         tool_version: expectedVersion,
         source_sha256: manifest.provenance.sha256,
         credential_keys: Object.values(stored.env),
-        ...(note !== undefined ? { note } : {}),
+        ...(auditNote ? { note: auditNote } : {}),
       });
-      return { binding: stored, stale: false };
+      return { binding: stored, stale: false, warnings };
     } catch (error) {
       return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
     }
@@ -345,6 +361,7 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
       // Snapshot every member at its CURRENT version + source hash. A member
       // that moved (or vanished) since the human's review fails closed here.
       const members: Record<string, { version: number; source_sha256: string }> = {};
+      const memberManifests: ToolManifest[] = [];
       for (const toolId of collection.tool_ids) {
         const index = registry.getIndex(toolId);
         if (!index) return reply.code(409).send({ error: `collection member tool ${toolId} no longer exists` });
@@ -358,11 +375,27 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
           return reply.code(409).send({ error: `collection member tool ${toolId} has no readable version ${index.current_version}` });
         }
         members[toolId] = { version: index.current_version, source_sha256: manifest.provenance.sha256 };
+        memberManifests.push(manifest);
       }
       if (!env || typeof env !== "object" || Array.isArray(env)) {
         return reply.code(400).send({ error: "env must be an object mapping env names to credential keys" });
       }
       if (note !== undefined && typeof note !== "string") return reply.code(400).send({ error: "note must be a string" });
+      // Non-blocking coverage warnings (issue #42): diff the grant against the
+      // collection's declaration AND every member manifest's declaration, so
+      // an under-declared collection cannot hide a member's missing env name.
+      const warnings: string[] = [];
+      const declaredGaps = coverageGaps(collection.required_credentials, env as Record<string, unknown>);
+      if (declaredGaps.length > 0) {
+        warnings.push(`collection declares required env not covered by the grant: ${declaredGaps.join(", ")}`);
+      }
+      const missingNames = new Set<string>(declaredGaps);
+      for (const manifest of memberManifests) {
+        const gaps = coverageGaps(manifest.required_credentials, env as Record<string, unknown>);
+        if (gaps.length === 0) continue;
+        warnings.push(`${manifest.name} (${manifest.id}): grant does not cover required env: ${gaps.join(", ")}`);
+        for (const name of gaps) missingNames.add(name);
+      }
       const binding: CollectionCredentialBinding = {
         collection_id: id,
         revision: expectedRevision,
@@ -371,6 +404,7 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
         bound_by: "human",
         bound_at: utcnow(),
         ...(note !== undefined ? { note } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
       };
       try {
         // Validate env names first: the UX-layer check that names the offender;
@@ -380,15 +414,18 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
           if (typeof key !== "string" || key === "") throw new Error(`env "${name}" must name a credential key`);
         }
         const stored = credentials.putCollectionBinding(binding);
+        const auditNote = [note, missingNames.size > 0 ? `incomplete grant: missing ${[...missingNames].join(", ")}` : undefined]
+          .filter(Boolean)
+          .join("; ");
         credentials.audit({
           kind: "binding_put",
           actor: "admin",
           collection_id: id,
           collection_revision: expectedRevision,
           credential_keys: Object.values(stored.env),
-          ...(note !== undefined ? { note } : {}),
+          ...(auditNote ? { note: auditNote } : {}),
         });
-        return { binding: stored, stale: false, stale_members: [], current_revision: collection.revision };
+        return { binding: stored, stale: false, stale_members: [], current_revision: collection.revision, warnings };
       } catch (error) {
         return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
       }

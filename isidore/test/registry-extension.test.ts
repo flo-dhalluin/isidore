@@ -456,6 +456,46 @@ test("nonzero exit is an error with the exit code and stderr tail; empty stdout 
   }
 });
 
+test("nonzero exit surfaces the child's structured JSON error from stdout (issue #42)", async () => {
+  const dir = tempDir();
+  try {
+    const { pi, tools } = fakePi();
+    const manifest = commandManifest({
+      name: "jsonfail",
+      command: {
+        argv: ["sh", "-c", `printf '{"ok":false,"error":"missing credential/env: NEXTCLOUD_CALDAV_URL"}\\n'; exit 1`],
+        files: {},
+      },
+    });
+    createRegistryExtension({ tools: [resolved(manifest)], cwd: dir })(pi);
+    const fail = await execute(tools.get("jsonfail")!, {}, dir);
+    assert.equal(fail.isError, true);
+    assert.match(fail.text, /exit code 1/);
+    assert.match(fail.text, /missing credential\/env: NEXTCLOUD_CALDAV_URL/, "the tool's own diagnosis must reach the agent");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("nonzero exit includes a bounded stdout tail when the output is not structured JSON", async () => {
+  const dir = tempDir();
+  try {
+    const { pi, tools } = fakePi();
+    const manifest = commandManifest({
+      name: "plainfail",
+      command: { argv: ["sh", "-c", "echo plain diagnostic; echo oops >&2; exit 3"], files: {} },
+    });
+    createRegistryExtension({ tools: [resolved(manifest)], cwd: dir })(pi);
+    const fail = await execute(tools.get("plainfail")!, {}, dir);
+    assert.equal(fail.isError, true);
+    assert.match(fail.text, /exit code 3/);
+    assert.match(fail.text, /plain diagnostic/);
+    assert.match(fail.text, /oops/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a missing program is a clean error, not a throw", async () => {
   const dir = tempDir();
   try {

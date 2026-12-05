@@ -372,6 +372,37 @@ export function redactSecrets(text: string, secrets: string[]): string {
   return out;
 }
 
+/**
+ * Actionable detail for a failed command (issue #42). A tool that reports a
+ * structured `{ok:false,error}` JSON document on stdout (the documented
+ * pattern) gets that error surfaced verbatim; otherwise a bounded stdout tail
+ * is included. The stderr tail is appended when present. Both inputs are
+ * already secret-redacted and capped by runCommand, so a failure is never
+ * just "exit code N" with the child's own diagnosis discarded.
+ */
+export function commandFailureDetail(stdout: string, stderr: string): string {
+  const parts: string[] = [];
+  const trimmed = stdout.trim();
+  let structured: string | null = null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { ok?: unknown; error?: unknown };
+      if (parsed && parsed.ok === false && typeof parsed.error === "string" && parsed.error !== "") {
+        structured = parsed.error;
+      }
+    } catch {
+      // not a single JSON document: fall through to the raw tail
+    }
+  }
+  if (structured !== null) parts.push(structured);
+  else if (trimmed) parts.push(trimmed.slice(-FAILURE_STDOUT_TAIL));
+  if (stderr) parts.push(stderr);
+  return parts.join("\n");
+}
+
+/** Bounded stdout tail included in a failure message when it is not structured JSON. */
+const FAILURE_STDOUT_TAIL = 2_000;
+
 function runCommand(
   manifest: ToolManifest,
   cachePath: string | null,
@@ -602,7 +633,10 @@ export function registerCommandTool(
         result = { text: `${manifest.name} aborted${stderrTail ? `\n${stderrTail}` : ""}`, isError: true };
       } else if (outcome.exitCode !== 0) {
         const how = outcome.signal ? `signal ${outcome.signal}` : `exit code ${outcome.exitCode}`;
-        result = { text: `${manifest.name} failed (${how})${stderrTail ? `\n${stderrTail}` : ""}`, isError: true };
+        // Surface the child's own diagnostics (issue #42): a structured
+        // {ok:false,error} on stdout wins, else bounded stdout/stderr tails.
+        const detail = commandFailureDetail(outcome.stdout, stderrTail);
+        result = { text: `${manifest.name} failed (${how})${detail ? `\n${detail}` : ""}`, isError: true };
       } else {
         result = { text: outcome.stdout || "(no output)", isError: false };
       }
