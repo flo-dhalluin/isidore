@@ -319,3 +319,50 @@ test("CredentialStore: legacy flat bindings file migrates on load", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CollectionRegistry: update() repairs required_credentials/description and bumps revision (issue #42)", () => {
+  const dir = tmp();
+  try {
+    const registry = new CollectionRegistry(join(dir, "collections"));
+    const collection = registry.create(
+      { name: "webcal", description: "under-declared", required_credentials: ["WEBCAL_PASSWORD"] },
+      owner,
+      { toolIds: ["tl_a"] },
+    );
+    assert.throws(() => registry.update("col_nope", { description: "x" }), /unknown collection/);
+    assert.throws(() => registry.update(collection.id, {}), /required_credentials and\/or description/);
+    // Same validation as create(): denylist, env-name shape, duplicates.
+    assert.throws(() => registry.update(collection.id, { required_credentials: ["PATH"] }), /not allowed/);
+    assert.throws(() => registry.update(collection.id, { required_credentials: ["lowercase"] }), /must match/);
+    assert.throws(() => registry.update(collection.id, { required_credentials: ["A", "A"] }), /duplicates/);
+    assert.throws(() => registry.update(collection.id, { required_credentials: "WEBCAL_URL" as never }), /array/);
+    assert.throws(() => registry.update(collection.id, { description: "   " }), /description/);
+    // Refused patches never mutate or bump.
+    assert.equal(registry.get(collection.id)!.revision, 1);
+    assert.deepEqual(registry.get(collection.id)!.required_credentials, ["WEBCAL_PASSWORD"]);
+    assert.equal(registry.get(collection.id)!.description, "under-declared");
+
+    const updated = registry.update(collection.id, {
+      required_credentials: ["WEBCAL_URL", "WEBCAL_PASSWORD"],
+      description: "repaired",
+    });
+    assert.equal(updated.revision, 2);
+    assert.deepEqual(updated.required_credentials, ["WEBCAL_URL", "WEBCAL_PASSWORD"]);
+    assert.equal(updated.description, "repaired");
+    // scope/status/ownership/membership stay untouched.
+    assert.deepEqual(updated.tool_ids, ["tl_a"]);
+    assert.equal(updated.scope, "conversation");
+    assert.equal(updated.status, "active");
+    assert.equal(updated.owner_root_id, "root_a");
+    assert.equal(updated.owner_task_id, "task_a");
+    // Persisted across reload.
+    assert.deepEqual(new CollectionRegistry(join(dir, "collections")).get(collection.id), updated);
+    // A required_credentials-only update keeps the description; clearing is allowed.
+    const cleared = registry.update(collection.id, { required_credentials: [] });
+    assert.equal(cleared.revision, 3);
+    assert.deepEqual(cleared.required_credentials, []);
+    assert.equal(cleared.description, "repaired");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

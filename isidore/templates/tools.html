@@ -272,6 +272,10 @@ function bindingSection(entry) {
          <a href="#diff-${esc(index.id)}" data-diff="${esc(index.id)}" data-bound-version="${esc(binding.version)}">view version diff</a>
        </p>`
     : "";
+  // Bind-time coverage warnings (issue #42): the grant omits a declared env name.
+  const bindingWarnings = binding && Array.isArray(binding.warnings) && binding.warnings.length
+    ? `<div class="warnbox">⚠️ incomplete binding — ${binding.warnings.map((w) => esc(w)).join("\n")}</div>`
+    : "";
   const boundInfo = binding
     ? `<p class="meta">bound v${esc(binding.version)} · source_sha256 <span class="sha">${esc(binding.source_sha256)}</span>${binding.note ? ` · ${esc(binding.note)}` : ""}</p>`
     : '<p class="meta">not bound — the tool runs with these env vars absent</p>';
@@ -286,6 +290,7 @@ function bindingSection(entry) {
     ${source}
     ${boundInfo}
     ${staleWarning}
+    ${bindingWarnings}
     ${hintBox}
     <div class="env-rows" data-binding="${esc(index.id)}" data-expected-version="${esc(index.current_version)}">${rows}</div>
     <input data-note="${esc(index.id)}" placeholder="binding note (optional)" value="${binding && binding.note ? esc(binding.note) : ""}">
@@ -327,10 +332,19 @@ function collectionBindingSection(collection, members) {
   const stale = !!info.stale;
   const staleMembers = Array.isArray(info.stale_members) ? info.stale_members : [];
   const required = Array.isArray(collection.required_credentials) ? collection.required_credentials : [];
-  if (!required.length && !binding) return "";
+  // Union of the members' declared requirements (issue #42): a name a member
+  // requires but the collection never declared must still be visible and
+  // bindable from this card, and loudly flagged as undeclared.
+  const memberRequired = [];
+  for (const entry of members) {
+    const declared = entry.manifest && Array.isArray(entry.manifest.required_credentials) ? entry.manifest.required_credentials : [];
+    for (const name of declared) if (!memberRequired.includes(name)) memberRequired.push(name);
+  }
+  if (!required.length && !binding && !memberRequired.length) return "";
 
   const env = (binding && binding.env) || {};
   const names = required.slice();
+  for (const name of memberRequired) if (!names.includes(name)) names.push(name);
   for (const name of Object.keys(env)) if (!names.includes(name)) names.push(name);
   const rows = names.length
     ? names.map((name) => {
@@ -381,6 +395,15 @@ function collectionBindingSection(collection, members) {
   const boundInfo = binding
     ? `<p class="meta">bound rev ${esc(binding.revision)}${binding.note ? ` · ${esc(binding.note)}` : ""}</p>`
     : "";
+  // Coverage indicator (issue #42): member-required names the collection never
+  // declared, plus the bind-time warnings stored on the grant itself.
+  const undeclared = memberRequired.filter((name) => !required.includes(name));
+  const coverageWarning = undeclared.length
+    ? `<div class="warnbox">⚠️ members require ${undeclared.map((n) => `<code>${esc(n)}</code>`).join(", ")} — not declared on this collection. Bind them below and use “edit” to add them to <code>required_credentials</code> so future reviews declare them.</div>`
+    : "";
+  const bindingWarnings = binding && Array.isArray(binding.warnings) && binding.warnings.length
+    ? `<div class="warnbox">⚠️ incomplete binding — ${binding.warnings.map((w) => esc(w)).join("\n")}</div>`
+    : "";
 
   return `<div class="binding collection-binding" data-col-binding-section="${esc(collection.id)}">
     <span class="who">collection credential binding</span>
@@ -389,6 +412,8 @@ function collectionBindingSection(collection, members) {
     ${audit}
     ${boundInfo}
     ${staleWarning}
+    ${coverageWarning}
+    ${bindingWarnings}
     <div class="env-rows" data-col-binding="${esc(collection.id)}" data-expected-revision="${esc(info.current_revision ?? collection.revision)}">${rows}</div>
     <input data-col-note="${esc(collection.id)}" placeholder="binding note (optional)" value="${binding && binding.note ? esc(binding.note) : ""}">
     <div class="actions">
@@ -410,6 +435,9 @@ function collectionCard(collection, members) {
   if (collection.status === "disabled") buttons.push(`<button class="ghost" data-act="col-enable" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">enable</button>`);
   buttons.push(`<button class="danger" data-act="col-delete" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">delete</button>`);
   const required = Array.isArray(collection.required_credentials) ? collection.required_credentials : [];
+  // Self-service repair (issue #42): edit required_credentials/description;
+  // the revision bump forces a human re-bind of any existing grant.
+  buttons.push(`<button class="ghost" data-act="col-edit" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}" data-revision="${esc(collection.revision)}" data-required="${esc(required.join(", "))}" data-description="${esc(collection.description || "")}">edit</button>`);
   return `<section class="collection" data-collection="${esc(collection.id)}">
     <header>
       <span class="name">${esc(collection.name)}</span>
@@ -576,6 +604,27 @@ function render(tools, credentials, collections) {
         try {
           await api("/api/collections/" + encodeURIComponent(id), {method: "DELETE"});
           collectionBindingCache.delete(id);
+        } catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-edit") {
+        // Pinned to the rendered revision: if the collection moved since this
+        // page rendered, the API refuses with 409 (mirrors approve/bind).
+        const reqInput = prompt(`Shared required_credentials for "${b.dataset.name}" (comma-separated env names):`, b.dataset.required || "");
+        if (reqInput === null) return;
+        const descInput = prompt("Description:", b.dataset.description || "");
+        if (descInput === null) return;
+        const parseList = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+        const required = parseList(reqInput);
+        const payload = { expected_revision: Number(b.dataset.revision) };
+        if (JSON.stringify(required) !== JSON.stringify(parseList(b.dataset.required || ""))) payload.required_credentials = required;
+        if (descInput.trim() && descInput !== (b.dataset.description || "")) payload.description = descInput;
+        if (payload.required_credentials === undefined && payload.description === undefined) return;
+        if (!confirm("Save changes? The revision bumps and any existing credential binding becomes STALE until re-bound.")) return;
+        b.disabled = true;
+        try {
+          await api("/api/collections/" + encodeURIComponent(id), {method: "PUT", body: JSON.stringify(payload)});
         } catch (e) { alert(e.message); }
         refresh(true);
         return;

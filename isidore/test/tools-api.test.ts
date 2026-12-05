@@ -1335,3 +1335,74 @@ test("e2e: single collection binding covers every member; a member update fails 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("PUT /api/collections/:id repairs required_credentials; the revision bump marks the binding stale (issue #42)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const seeded = seedCollection(settings, "webcal", ["list-events"], "conversation");
+  const { app } = await createApp(settings);
+  try {
+    const id = seeded.collection.id;
+    const url = `/api/collections/${id}`;
+    // Admin-only: a missing token gets 401.
+    assert.equal(
+      (await app.inject({ method: "PUT", url, payload: { expected_revision: 1, required_credentials: ["WEBCAL_URL"] } })).statusCode,
+      401,
+    );
+    // Bind at revision 1 first (the grant the repair must NOT rewrite).
+    await app.inject({ method: "PUT", url: "/api/credentials/webcal_url", headers: adminAuth, payload: { value: "https://cal.example/dav", kind: "config" } });
+    const bound = await app.inject({
+      method: "PUT", url: `${url}/credentials`, headers: adminAuth,
+      payload: { expected_revision: 1, env: { WEBCAL_URL: "webcal_url" } },
+    });
+    assert.equal(bound.statusCode, 200, bound.body);
+    // Guards: missing/moved revision, empty patch, unknown id, invalid names.
+    assert.equal((await app.inject({ method: "PUT", url, headers: adminAuth, payload: { required_credentials: ["WEBCAL_URL"] } })).statusCode, 400);
+    assert.equal((await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 99, required_credentials: ["WEBCAL_URL"] } })).statusCode, 409);
+    assert.equal((await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1 } })).statusCode, 400);
+    assert.equal(
+      (await app.inject({ method: "PUT", url: "/api/collections/col_nope", headers: adminAuth, payload: { expected_revision: 1, description: "x" } })).statusCode,
+      404,
+    );
+    const bad = await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, required_credentials: ["PATH"] } });
+    assert.equal(bad.statusCode, 400);
+    assert.match(bad.json().error, /PATH/);
+    assert.equal(seeded.collections.get(id)!.revision, 1, "a refused edit never bumps");
+
+    // The repair: add the missing name, bump 1 -> 2, binding goes stale untouched.
+    const updated = await app.inject({
+      method: "PUT", url, headers: adminAuth,
+      payload: { expected_revision: 1, required_credentials: ["WEBCAL_URL", "WEBCAL_PASSWORD"] },
+    });
+    assert.equal(updated.statusCode, 200, updated.body);
+    const body = updated.json();
+    assert.equal(body.collection.revision, 2);
+    assert.deepEqual(body.collection.required_credentials, ["WEBCAL_URL", "WEBCAL_PASSWORD"]);
+    assert.deepEqual(body.collection.tool_ids, seeded.toolIds);
+    assert.equal(body.collection.status, "active");
+    assert.equal(body.current_revision, 2);
+    assert.equal(body.stale, true, "the revision bump marks the existing binding stale");
+    assert.equal(body.binding.revision, 1);
+    assert.deepEqual(body.binding.env, { WEBCAL_URL: "webcal_url" }, "the binding env is never rewritten");
+    assert.equal(body.tools.length, 1);
+    // GET agrees, and a re-bind at the new revision with full coverage is fresh.
+    const status = await app.inject({ method: "GET", url: `${url}/credentials`, headers: adminAuth });
+    assert.equal(status.json().stale, true);
+    await app.inject({ method: "PUT", url: "/api/credentials/webcal_password", headers: adminAuth, payload: { value: "supersecretvalue", kind: "secret" } });
+    const rebound = await app.inject({
+      method: "PUT", url: `${url}/credentials`, headers: adminAuth,
+      payload: { expected_revision: 2, env: { WEBCAL_URL: "webcal_url", WEBCAL_PASSWORD: "webcal_password" } },
+    });
+    assert.equal(rebound.statusCode, 200, rebound.body);
+    assert.equal(rebound.json().stale, false);
+    assert.deepEqual(rebound.json().warnings, []);
+    // The old revision can no longer be edited (TOCTOU guard).
+    assert.equal(
+      (await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, description: "late" } })).statusCode,
+      409,
+    );
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
