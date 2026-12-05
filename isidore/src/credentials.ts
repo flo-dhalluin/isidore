@@ -69,6 +69,13 @@ export interface CredentialBinding {
   bound_at: string;
   /** Free-text note from the approving human, shown in the audit log. */
   note?: string;
+  /**
+   * Non-blocking coverage warnings recorded at bind time (issue #42): env
+   * names the tool's required_credentials declares but the grant omits. The
+   * grant still resolves fail-closed at runtime; this makes the omission
+   * visible on the binding card at the moment a human approves it.
+   */
+  warnings?: string[];
 }
 
 /**
@@ -90,6 +97,11 @@ export interface CollectionCredentialBinding {
   bound_by: "human";
   bound_at: string;
   note?: string;
+  /**
+   * Non-blocking coverage warnings recorded at bind time (issue #42): env
+   * names the collection or its member tools require but the grant omits.
+   */
+  warnings?: string[];
 }
 
 /**
@@ -125,6 +137,7 @@ export type AuditKind =
   | "binding_put"
   | "binding_delete"
   | "binding_stale_drop"
+  | "binding_incomplete_drop"
   | "credential_leaked_to_workspace"
   | "approval_created"
   | "approval_resolved";
@@ -219,6 +232,7 @@ const CREDENTIAL_AUDIT_KINDS: ReadonlySet<AuditKind> = new Set([
   "binding_put",
   "binding_delete",
   "binding_stale_drop",
+  "binding_incomplete_drop",
   "credential_leaked_to_workspace",
 ]);
 const APPROVAL_AUDIT_KINDS: ReadonlySet<AuditKind> = new Set(["approval_created", "approval_resolved"]);
@@ -484,6 +498,7 @@ export class CredentialStore {
         throw new Error(`binding.env["${name}"] references unknown credential "${value}"`);
       }
     }
+    const warnings = Array.isArray(binding.warnings) ? binding.warnings.filter((warning) => typeof warning === "string") : [];
     const stored: CollectionCredentialBinding = {
       collection_id: binding.collection_id,
       revision: binding.revision,
@@ -494,6 +509,7 @@ export class CredentialStore {
       bound_by: "human",
       bound_at: typeof binding.bound_at === "string" && binding.bound_at !== "" ? binding.bound_at : utcnow(),
       ...(typeof binding.note === "string" ? { note: binding.note } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
     this.collectionBindings.set(stored.collection_id, stored);
     this.writeBindings();

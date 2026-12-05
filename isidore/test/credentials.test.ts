@@ -849,3 +849,93 @@ test("putCollectionBinding persists only known fields", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// --- issue #42: bind-time coverage warnings ---
+
+test("PUT tool binding warns when the grant omits required env names; warnings persist (issue #42)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const tool = registry.create(
+    { ...directToolInput("list-events"), required_credentials: ["GITHUB_TOKEN", "WEBCAL_URL"] },
+    { scope: "conversation", rootId: COLLECTION_OWNER.rootId, taskId: COLLECTION_OWNER.taskId, origin: "web" },
+  );
+  const { app } = await createApp(settings);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const url = `/api/tools/${tool.id}/credentials`;
+    // Non-blocking: the partial grant is accepted but the gap is named.
+    const bound = await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(bound.statusCode, 200, bound.body);
+    const body = bound.json();
+    assert.equal(body.warnings.length, 1);
+    assert.match(body.warnings[0], /grant does not cover required env: WEBCAL_URL/);
+    // Stored alongside the binding and returned by GET (rendered on the card).
+    assert.deepEqual(body.binding.warnings, body.warnings);
+    const status = await app.inject({ method: "GET", url, headers: adminAuth });
+    assert.deepEqual(status.json().binding.warnings, body.warnings);
+    // The audit marks the grant incomplete instead of a plain success.
+    const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    const entry = audit.json().entries.find((e: any) => e.kind === "binding_put" && e.tool_id === tool.id);
+    assert.match(entry.note, /incomplete grant: missing WEBCAL_URL/);
+    // A complete grant carries no warnings.
+    await app.inject({ method: "PUT", url: "/api/credentials/webcal_url", headers: adminAuth, payload: { value: "https://cal.example/dav", kind: "config" } });
+    const full = await app.inject({
+      method: "PUT", url, headers: adminAuth,
+      payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token", WEBCAL_URL: "webcal_url" }, note: "reviewed" },
+    });
+    assert.equal(full.statusCode, 200, full.body);
+    assert.deepEqual(full.json().warnings, []);
+    assert.equal(full.json().binding.warnings, undefined);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("PUT collection binding warns per member when the grant omits required env names (issue #42)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const required = ["NEXTCLOUD_CALDAV_URL", "NEXTCLOUD_USERNAME", "NEXTCLOUD_PASSWORD"];
+  const owner = { scope: "conversation" as const, rootId: COLLECTION_OWNER.rootId, taskId: COLLECTION_OWNER.taskId, origin: "web" };
+  const lister = registry.create({ ...directToolInput("list-events"), required_credentials: required }, owner);
+  const creator = registry.create({ ...directToolInput("create_event"), required_credentials: required }, owner);
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  // Under-declared collection: the URL name is missing from the declaration.
+  const collection = collections.create(
+    { name: "nextcloud-calendar", description: "nextcloud", required_credentials: ["NEXTCLOUD_USERNAME", "NEXTCLOUD_PASSWORD"] },
+    owner,
+    { toolIds: [lister.id, creator.id] },
+  );
+  registry.setCollection(lister.id, collection.id);
+  registry.setCollection(creator.id, collection.id);
+  const { app } = await createApp(settings);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/nc_user", headers: adminAuth, payload: { value: "calendar-user", kind: "config" } });
+    await app.inject({ method: "PUT", url: "/api/credentials/nc_pass", headers: adminAuth, payload: { value: "nc-password-value-123", kind: "secret" } });
+    const url = `/api/collections/${collection.id}/credentials`;
+    const bound = await app.inject({
+      method: "PUT", url, headers: adminAuth,
+      payload: { expected_revision: 1, env: { NEXTCLOUD_USERNAME: "nc_user", NEXTCLOUD_PASSWORD: "nc_pass" } },
+    });
+    assert.equal(bound.statusCode, 200, bound.body);
+    const body = bound.json();
+    // One warning per member, each naming the missing env var.
+    assert.equal(body.warnings.length, 2);
+    for (const manifest of [lister, creator]) {
+      const warning = body.warnings.find((w: string) => w.includes(manifest.id));
+      assert.ok(warning, JSON.stringify(body.warnings));
+      assert.match(warning, /grant does not cover required env: NEXTCLOUD_CALDAV_URL/);
+    }
+    // Persisted on the binding and surfaced by GET.
+    assert.deepEqual(body.binding.warnings, body.warnings);
+    const status = await app.inject({ method: "GET", url, headers: adminAuth });
+    assert.deepEqual(status.json().binding.warnings, body.warnings);
+    // The audit marks the grant incomplete.
+    const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    const entry = audit.json().entries.find((e: any) => e.kind === "binding_put" && e.collection_id === collection.id);
+    assert.match(entry.note, /incomplete grant: missing NEXTCLOUD_CALDAV_URL/);
+  } finally {
+    await closeApp(app, dir);
+  }
+});

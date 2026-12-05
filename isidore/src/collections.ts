@@ -73,6 +73,22 @@ const TOOL_SCOPES: ReadonlySet<string> = new Set(["task", "conversation", "globa
 const TOOL_STATUSES: ReadonlySet<string> = new Set(["active", "disabled", "pending_approval"]);
 const MAX_REQUIRED_CREDENTIALS = 32;
 
+/** Shared required_credentials validation for create() and update(). */
+function validateRequiredCredentials(input: unknown): string[] {
+  const requiredCredentials = input ?? [];
+  if (!Array.isArray(requiredCredentials)) throw new Error("required_credentials must be an array of env var names");
+  if (requiredCredentials.length > MAX_REQUIRED_CREDENTIALS) {
+    throw new Error(`required_credentials may name at most ${MAX_REQUIRED_CREDENTIALS} env vars`);
+  }
+  const seen = new Set<string>();
+  for (const name of requiredCredentials) {
+    validateCredentialEnvName(name);
+    if (seen.has(name)) throw new Error(`required_credentials must not contain duplicates: ${name}`);
+    seen.add(name);
+  }
+  return requiredCredentials as string[];
+}
+
 /** Defensive shape check for an on-disk record; corrupt files are skipped, not trusted. */
 function isValidCollectionRecord(collection: unknown): collection is ToolCollection {
   if (!collection || typeof collection !== "object") return false;
@@ -174,17 +190,7 @@ export class CollectionRegistry {
     if (bornPending && (!owner.rootId || !owner.taskId)) {
       throw new Error("a pending global collection requires creator rootId and taskId (ownership is kept until human approval)");
     }
-    const requiredCredentials = input.required_credentials ?? [];
-    if (!Array.isArray(requiredCredentials)) throw new Error("required_credentials must be an array of env var names");
-    if (requiredCredentials.length > MAX_REQUIRED_CREDENTIALS) {
-      throw new Error(`required_credentials may name at most ${MAX_REQUIRED_CREDENTIALS} env vars`);
-    }
-    const seen = new Set<string>();
-    for (const name of requiredCredentials) {
-      validateCredentialEnvName(name);
-      if (seen.has(name)) throw new Error(`required_credentials must not contain duplicates: ${name}`);
-      seen.add(name);
-    }
+    const requiredCredentials = validateRequiredCredentials(input.required_credentials);
     const toolIds = opts.toolIds ?? [];
     if (toolIds.length > MAX_TOOLS_PER_CONVERSATION) {
       throw new Error(`a collection may hold at most ${MAX_TOOLS_PER_CONVERSATION} tools`);
@@ -258,6 +264,32 @@ export class CollectionRegistry {
   bumpRevision(id: string): ToolCollection {
     const collection = this.collections.get(id);
     if (!collection) throw new Error(`unknown collection: ${id}`);
+    collection.revision += 1;
+    this.write(collection);
+    return collection;
+  }
+
+  /**
+   * Human self-service repair (issue #42): correct an under-declared
+   * required_credentials list (and/or the description) without touching
+   * scope/status/ownership/membership. ALWAYS bumps the revision, so any
+   * existing credential binding goes stale: an edit never rewrites a
+   * binding's env — a human must re-review and re-bind (fail-closed preserved).
+   * Validation runs BEFORE any mutation, so a refused patch changes nothing.
+   */
+  update(id: string, patch: { required_credentials?: string[]; description?: string }): ToolCollection {
+    const collection = this.collections.get(id);
+    if (!collection) throw new Error(`unknown collection: ${id}`);
+    if (!patch || typeof patch !== "object" || (patch.required_credentials === undefined && patch.description === undefined)) {
+      throw new Error("update requires required_credentials and/or description");
+    }
+    if (patch.description !== undefined && (typeof patch.description !== "string" || patch.description.trim() === "")) {
+      throw new Error("collection description must be a non-empty string");
+    }
+    const requiredCredentials =
+      patch.required_credentials !== undefined ? validateRequiredCredentials(patch.required_credentials) : null;
+    if (patch.description !== undefined) collection.description = patch.description;
+    if (requiredCredentials !== null) collection.required_credentials = [...requiredCredentials];
     collection.revision += 1;
     this.write(collection);
     return collection;

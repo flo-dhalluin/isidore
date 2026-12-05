@@ -478,6 +478,59 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
       return { collection, tools, ...status };
     });
 
+    // Human self-service repair (issue #42): correct an under-declared
+    // required_credentials list (and/or description). Pinned to
+    // expected_revision (TOCTOU guard, mirrors approve); the revision bump
+    // marks any existing binding STALE — its env is never rewritten, a human
+    // must re-review and re-bind. scope/status/membership stay untouched.
+    app.put("/api/collections/:id", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      const body = request.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return reply.code(400).send({ error: "body must be a JSON object" });
+      }
+      const { expected_revision, required_credentials, description } = body as {
+        expected_revision?: unknown;
+        required_credentials?: unknown;
+        description?: unknown;
+      };
+      if (typeof expected_revision !== "number" || !Number.isInteger(expected_revision) || expected_revision <= 0) {
+        return reply.code(400).send({ error: "expected_revision must be present and a positive integer" });
+      }
+      if (expected_revision !== collection.revision) {
+        return reply.code(409).send({
+          error: `collection ${id} is now at revision ${collection.revision}, not the reviewed revision ${expected_revision}; re-review before editing`,
+        });
+      }
+      if (required_credentials === undefined && description === undefined) {
+        return reply.code(400).send({ error: "nothing to update: pass required_credentials and/or description" });
+      }
+      let updated: ToolCollection;
+      try {
+        updated = collections.update(id, {
+          ...(required_credentials !== undefined ? { required_credentials: required_credentials as string[] } : {}),
+          ...(description !== undefined ? { description: description as string } : {}),
+        });
+      } catch (error) {
+        return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
+      }
+      const tools = updated.tool_ids.flatMap((toolId) => {
+        const index = registry.getIndex(toolId);
+        if (!index) return [];
+        const manifest = registry.get(toolId);
+        return [{ index, manifest: manifest ? withLiveState(manifest, index) : null }];
+      });
+      const credentials = opts.credentials;
+      const binding = credentials?.getCollectionBinding(id) ?? null;
+      const status = credentials
+        ? collectionBindingStatus(credentials, registry, updated, binding)
+        : { binding: null, stale: false, stale_members: [], current_revision: updated.revision };
+      return { collection: updated, tools, ...status };
+    });
+
     app.post("/api/collections/:id/approve", async (request, reply) => {
       if (!adminOnly(request, reply, opts)) return;
       // REST callers MUST pin the reviewed revision, unlike the per-tool

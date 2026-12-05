@@ -130,6 +130,10 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
     const manifest = registry.get(toolId, pinnedVersion);
     if (!manifest || manifest.kind !== "mcp" || !manifest.mcp) return notFound(reply);
     if (manifest.provenance.sha256 !== pinnedSha256) return notFound(reply);
+    // Coverage (issue #42): a grant omitting a declared required env name is
+    // incomplete — fail closed here too, never forward with a silently
+    // loosened header set (mirrors runner.ts buildValues).
+    if ((manifest.required_credentials ?? []).some((name) => !(name in boundEnv))) return notFound(reply);
 
     // Expand the reviewed `${ENV}` header templates from the credential store.
     // A bound env whose credential is missing aborts the request (fail closed);

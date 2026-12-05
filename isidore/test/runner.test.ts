@@ -1608,3 +1608,132 @@ test("rolling a collection member back to its pinned version restores credential
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// --- issue #42: an incomplete grant fails closed with a named reason ---
+
+test("a collection grant omitting a member's required env var drops fail-closed (issue #42)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  const store = new TaskStore(join(dir, "tasks"));
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const collections = new CollectionRegistry(join(dir, "collections"));
+  const credentials = new CredentialStore(join(dir, "state"));
+  const owner = { scope: "conversation" as const, rootId: "t_conv", taskId: "t_conv-1", origin: "task" };
+  const manifest = registry.create(
+    {
+      name: "nextcloud-calendar-list-events",
+      kind: "command",
+      description: "list",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo list"], files: {} },
+      required_credentials: ["NEXTCLOUD_CALDAV_URL", "NEXTCLOUD_USERNAME", "NEXTCLOUD_PASSWORD"],
+    },
+    owner,
+  );
+  // Under-declared collection: only 2 of the member's 3 required names.
+  const collection = collections.create(
+    { name: "nextcloud-calendar", description: "nextcloud", required_credentials: ["NEXTCLOUD_USERNAME", "NEXTCLOUD_PASSWORD"] },
+    owner,
+    { toolIds: [manifest.id] },
+  );
+  registry.setCollection(manifest.id, collection.id);
+  credentials.put({ key: "nc_user", value: "calendar-user", kind: "config" });
+  credentials.put({ key: "nc_pass", value: "nc-password-value-123", kind: "secret" });
+  const pin = { [manifest.id]: { version: manifest.version, source_sha256: manifest.provenance.sha256 } };
+  credentials.putCollectionBinding({
+    collection_id: collection.id,
+    revision: collection.revision,
+    members: pin,
+    env: { NEXTCLOUD_USERNAME: "nc_user", NEXTCLOUD_PASSWORD: "nc_pass" },
+    bound_by: "human",
+    bound_at: "2026-01-01T00:00:00.000000+00:00",
+  });
+  const runner = new Runner({
+    store,
+    workspaceRoot: join(dir, "ws"),
+    workerScript: fakeWorker(dir, "cat > request.json\n"),
+    workerBin: "sh",
+    maxWorkers: 1,
+    timeout: null,
+    model: null,
+    mode: "print",
+    unsafeNoSandbox: true,
+    registry,
+    toolCacheRoot: join(dir, "tool-cache"),
+    credentials,
+  });
+  try {
+    const { task, request } = await runAndRead(runner, store);
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.equal(shipped[manifest.id], undefined, "an incomplete grant must not ship a partial environment");
+    const warning = task.warnings.find((entry) => entry.includes("credential_binding_incomplete"));
+    assert.ok(warning, JSON.stringify(task.warnings));
+    assert.ok(warning.includes("NEXTCLOUD_CALDAV_URL"), "the gap is named");
+    assert.ok(warning.includes("credentials dropped"));
+    const drop = credentials
+      .readAudit({ kind: "credential" })
+      .find((entry) => entry.kind === "binding_incomplete_drop" && entry.tool_id === manifest.id);
+    assert.ok(drop, "audit records the incomplete drop");
+    assert.equal(drop?.collection_id, collection.id);
+    assert.ok(drop?.note?.includes("NEXTCLOUD_CALDAV_URL"));
+
+    // Completing the grant (all three names) restores credentials.
+    credentials.put({ key: "nc_url", value: "https://cloud.example/remote.php/dav", kind: "config" });
+    credentials.putCollectionBinding({
+      collection_id: collection.id,
+      revision: collection.revision,
+      members: pin,
+      env: { NEXTCLOUD_USERNAME: "nc_user", NEXTCLOUD_PASSWORD: "nc_pass", NEXTCLOUD_CALDAV_URL: "nc_url" },
+      bound_by: "human",
+      bound_at: "2026-01-01T00:00:00.000000+00:00",
+    });
+    const second = await runAndRead(runner, store);
+    const restored = (second.request.toolCredentials ?? {}) as Record<string, { env: Record<string, unknown> }>;
+    assert.ok(restored[manifest.id], "a complete grant resolves");
+    assert.deepEqual(Object.keys(restored[manifest.id].env).sort(), ["NEXTCLOUD_CALDAV_URL", "NEXTCLOUD_PASSWORD", "NEXTCLOUD_USERNAME"]);
+    assert.ok(!second.task.warnings.some((entry) => entry.includes("credential_binding_incomplete")));
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a direct per-tool grant omitting a required env var drops fail-closed; covered tools keep working", async () => {
+  const { dir, store, registry, credentials, manifest, runner } = credentialSetup();
+  try {
+    const needy = registry.create(
+      {
+        name: "needy",
+        kind: "command",
+        description: "needs two",
+        input_schema: { type: "object", properties: {} },
+        command: { argv: ["sh", "-c", "echo needy"], files: {} },
+        required_credentials: ["GITHUB_TOKEN", "ENDPOINT_URL"],
+      },
+      { scope: "conversation", rootId: "t_conv", taskId: "t_conv-1", origin: "task" },
+    );
+    credentials.putBinding({
+      tool_id: needy.id,
+      version: 1,
+      source_sha256: needy.provenance.sha256,
+      env: { GITHUB_TOKEN: "gh" },
+      bound_by: "human",
+      bound_at: "2026-01-01T00:00:00.000000+00:00",
+    });
+    const { task, request } = await runAndRead(runner, store);
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.equal(shipped[needy.id], undefined, "the incomplete direct grant is dropped");
+    assert.ok(
+      task.warnings.some((warning) => warning.includes("credential_binding_incomplete") && warning.includes("ENDPOINT_URL")),
+      JSON.stringify(task.warnings),
+    );
+    // The fully covered tool is unaffected.
+    assert.deepEqual(shipped[manifest.id], {
+      version: manifest.version,
+      source_sha256: manifest.provenance.sha256,
+      env: { GITHUB_TOKEN: { value: "gh-secret-value-123", kind: "secret" } },
+    });
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
