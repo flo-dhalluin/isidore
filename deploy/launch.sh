@@ -40,15 +40,19 @@
 
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# This script lives in deploy/; the repo root is its parent. The tar sync ships
+# the whole repo (compose.yaml, build contexts, ...) to the host.
+DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$DEPLOY_DIR/.." && pwd)"
 
-# Optional local .env (KEY=VALUE lines), loaded before the config defaults so
-# it can override anything (e.g. ISIDORE_TOKEN). Never shipped to the host: the
-# repo tar excludes ./.env. Values are sourced, so quote them like shell code.
-if [ -f "$REPO_DIR/.env" ]; then
+# Optional local .env (KEY=VALUE lines) next to this script (see .env.example),
+# loaded before the config defaults so it can override anything (e.g.
+# ISIDORE_TOKEN). Never shipped to the host: the repo tar excludes .env files
+# at any depth. Values are sourced, so quote them like shell code.
+if [ -f "$DEPLOY_DIR/.env" ]; then
   set -a
   # shellcheck disable=SC1091
-  . "$REPO_DIR/.env"
+  . "$DEPLOY_DIR/.env"
   set +a
 fi
 
@@ -73,7 +77,7 @@ PI_WEB_PACKAGE=${PI_WEB_PACKAGE:-}    # empty => pi-web-access
 ISIDORE_IMAGE_REGISTRY=${ISIDORE_IMAGE_REGISTRY:-ghcr.io/flo-dhalluin}
 ISIDORE_IMAGE_TAG=${ISIDORE_IMAGE_TAG:-latest}
 
-CLOUD_INIT="$REPO_DIR/cloud-config-scw-ipv6.yaml"
+CLOUD_INIT="$DEPLOY_DIR/cloud-config-scw-ipv6.yaml"
 ssh_host="$SSH_USER@$SSH_TARGET"
 
 SSH_OPTS=(
@@ -208,9 +212,11 @@ tar -C "$REPO_DIR" \
     --exclude='*/.venv' \
     --exclude='*/__pycache__' \
     --exclude='*.pyc' \
-    --exclude='./.env' \
-    --exclude='./.env.*' \
+    --exclude='.env' \
+    --exclude='.env.*' \
     --exclude='./docs' \
+    --exclude='*.token' \
+    --exclude='*.key' \
     -cf - . \
   | ssh_run "tar -C '$REMOTE_DIR' -xf -"
 echo "  repo synced"
