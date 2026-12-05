@@ -15,7 +15,8 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { deny, resolveAuth } from "./auth.ts";
-import { CredentialStore, validateCredentialEnvName, type CredentialBinding, type CredentialKind } from "./credentials.ts";
+import type { CollectionRegistry, ToolCollection } from "./collections.ts";
+import { CredentialStore, validateCredentialEnvName, type CollectionCredentialBinding, type CredentialBinding, type CredentialKind } from "./credentials.ts";
 import { utcnow } from "./store.ts";
 import type { TokenRegistry } from "./tokens.ts";
 import type { ToolIndex, ToolManifest, ToolRegistry } from "./tools.ts";
@@ -26,6 +27,12 @@ export interface CredentialsApiOptions {
   tokens: TokenRegistry;
   /** Effective admin token (createApp's generated fallback included). */
   adminToken: string;
+  /**
+   * Optional collection registry: when present, the single collection
+   * binding routes (/api/collections/:id/credentials) are registered and
+   * DELETE /api/credentials/:key also guards collection bindings.
+   */
+  collections?: CollectionRegistry;
 }
 
 /** Admin gate: task tokens and missing/invalid tokens alike get 401. */
@@ -50,6 +57,65 @@ function bindingStale(binding: CredentialBinding, index: ToolIndex | undefined, 
   return !manifest || manifest.provenance.sha256 !== binding.source_sha256;
 }
 
+/** Computed staleness for a collection binding (shared with the tools API). */
+export interface CollectionBindingStatus {
+  binding: CollectionCredentialBinding | null;
+  stale: boolean;
+  stale_members: Array<{ tool_id: string; reason: string }>;
+  current_revision: number;
+}
+
+/**
+ * Compare a collection's LIVE membership/versions against the human's pinned
+ * snapshot. Untouched member tools stay bound; a tool that moved, a tool added
+ * after the review, a tool whose reviewed source changed, or a reviewed tool
+ * later removed all surface as per-member reasons (fail-closed at resolve
+ * time). With no binding there is nothing pinned: not stale, no members.
+ */
+export function collectionBindingStatus(
+  credentials: CredentialStore,
+  registry: ToolRegistry,
+  collection: ToolCollection,
+  binding: CollectionCredentialBinding | null,
+): CollectionBindingStatus {
+  if (!binding) {
+    return { binding: null, stale: false, stale_members: [], current_revision: collection.revision };
+  }
+  const stale_members: Array<{ tool_id: string; reason: string }> = [];
+  const memberIds = new Set(collection.tool_ids);
+  for (const toolId of collection.tool_ids) {
+    const index = registry.getIndex(toolId);
+    if (!index) {
+      stale_members.push({ tool_id: toolId, reason: "member tool no longer exists" });
+      continue;
+    }
+    const pinned = binding.members[toolId];
+    if (!pinned) {
+      stale_members.push({ tool_id: toolId, reason: "not pinned (added after the reviewed revision)" });
+      continue;
+    }
+    if (pinned.version !== index.current_version) {
+      stale_members.push({ tool_id: toolId, reason: `updated to v${index.current_version} since review (pinned v${pinned.version})` });
+      continue;
+    }
+    const manifest = registry.get(toolId, pinned.version);
+    if (!manifest || manifest.provenance.sha256 !== pinned.source_sha256) {
+      stale_members.push({ tool_id: toolId, reason: "source hash no longer matches the reviewed version" });
+    }
+  }
+  for (const toolId of Object.keys(binding.members)) {
+    if (!memberIds.has(toolId)) {
+      stale_members.push({ tool_id: toolId, reason: "removed from the collection since review" });
+    }
+  }
+  return {
+    binding,
+    stale: binding.revision !== collection.revision || stale_members.length > 0,
+    stale_members,
+    current_revision: collection.revision,
+  };
+}
+
 export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsApiOptions): void {
   const { credentials, registry } = opts;
 
@@ -64,8 +130,24 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
         byKey.set(key, list);
       }
     }
+    const collectionsByKey = new Map<string, Array<{ collection_id: string; collection_name: string; revision: number }>>();
+    for (const binding of credentials.listCollectionBindings()) {
+      for (const key of Object.values(binding.env)) {
+        const list = collectionsByKey.get(key) ?? [];
+        list.push({
+          collection_id: binding.collection_id,
+          collection_name: opts.collections?.get(binding.collection_id)?.name ?? binding.collection_id,
+          revision: binding.revision,
+        });
+        collectionsByKey.set(key, list);
+      }
+    }
     return {
-      credentials: credentials.list().map((summary) => ({ ...summary, bound_to: byKey.get(summary.key) ?? [] })),
+      credentials: credentials.list().map((summary) => ({
+        ...summary,
+        bound_to: byKey.get(summary.key) ?? [],
+        bound_to_collections: collectionsByKey.get(summary.key) ?? [],
+      })),
     };
   });
 
@@ -77,7 +159,12 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
     const bound_to = credentials
       .bindingsForCredential(key)
       .map((binding) => ({ tool_id: binding.tool_id, tool_name: registry.getIndex(binding.tool_id)?.name ?? binding.tool_id, version: binding.version }));
-    return { credential: { ...summary, bound_to } };
+    const bound_to_collections = credentials.collectionBindingsForCredential(key).map((binding) => ({
+      collection_id: binding.collection_id,
+      collection_name: opts.collections?.get(binding.collection_id)?.name ?? binding.collection_id,
+      revision: binding.revision,
+    }));
+    return { credential: { ...summary, bound_to, bound_to_collections } };
   });
 
   // Create or update. `kind` may be omitted on update to keep the existing kind.
@@ -115,11 +202,12 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
     const key = (request.params as { key: string }).key;
     if (!credentials.has(key)) return reply.code(404).send({ error: `unknown credential: ${key}` });
     const force = (request.query as { force?: string }).force === "1";
-    const referenced = credentials.bindingsForCredential(key);
-    if (referenced.length > 0 && !force) {
+    const referenced = credentials.referencesCredential(key);
+    const total = referenced.tools.length + referenced.collections.length;
+    if (total > 0 && !force) {
       return reply.code(409).send({
-        error: `credential "${key}" is referenced by ${referenced.length} binding(s); pass ?force=1 to orphan them`,
-        bound_to: referenced.map((binding) => binding.tool_id),
+        error: `credential "${key}" is referenced by ${total} binding(s); pass ?force=1 to orphan them`,
+        bound_to: [...referenced.tools.map((binding) => binding.tool_id), ...referenced.collections.map((binding) => binding.collection_id)],
       });
     }
     credentials.delete(key);
@@ -127,7 +215,7 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
       kind: "credential_delete",
       actor: "admin",
       credential_keys: [key],
-      ...(referenced.length > 0 ? { note: `forced; orphaned ${referenced.length} binding(s)` } : {}),
+      ...(total > 0 ? { note: `forced; orphaned ${total} binding(s)` } : {}),
     });
     return reply.code(204).send();
   });
@@ -216,6 +304,112 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
     });
     return reply.code(204).send();
   });
+
+  if (opts.collections) {
+    const collections = opts.collections;
+
+    // Collection binding status: the pinned snapshot vs live membership/versions.
+    app.get("/api/collections/:id/credentials", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      const binding = credentials.getCollectionBinding(id) ?? null;
+      return collectionBindingStatus(credentials, registry, collection, binding);
+    });
+
+    // Bind, pinned to expected_revision (must equal the collection's revision)
+    // PLUS an explicit {version, source_sha256} snapshot of every member tool.
+    app.put("/api/collections/:id/credentials", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      const body = request.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return reply.code(400).send({ error: "body must be a JSON object" });
+      }
+      const { expected_revision, env, note } = body as { expected_revision?: unknown; env?: unknown; note?: unknown };
+      const expectedRevision = positiveInt(expected_revision);
+      if (expectedRevision === null) {
+        return reply.code(400).send({ error: "expected_revision must be present and a positive integer" });
+      }
+      if (expectedRevision !== collection.revision) {
+        return reply.code(409).send({
+          error: `collection ${id} is now at revision ${collection.revision}, not the reviewed revision ${expectedRevision}; re-review before binding`,
+        });
+      }
+      if (collection.tool_ids.length === 0) {
+        return reply.code(400).send({ error: "collection has no member tools to bind" });
+      }
+      // Snapshot every member at its CURRENT version + source hash. A member
+      // that moved (or vanished) since the human's review fails closed here.
+      const members: Record<string, { version: number; source_sha256: string }> = {};
+      for (const toolId of collection.tool_ids) {
+        const index = registry.getIndex(toolId);
+        if (!index) return reply.code(409).send({ error: `collection member tool ${toolId} no longer exists` });
+        // Mirrors approveCollectionPromotion's pre-flight: a desynced
+        // membership must never be pinned into a binding.
+        if (index.collection_id !== id) {
+          return reply.code(409).send({ error: `tool ${toolId} is not a member of collection ${id}` });
+        }
+        const manifest = registry.get(toolId, index.current_version);
+        if (!manifest) {
+          return reply.code(409).send({ error: `collection member tool ${toolId} has no readable version ${index.current_version}` });
+        }
+        members[toolId] = { version: index.current_version, source_sha256: manifest.provenance.sha256 };
+      }
+      if (!env || typeof env !== "object" || Array.isArray(env)) {
+        return reply.code(400).send({ error: "env must be an object mapping env names to credential keys" });
+      }
+      if (note !== undefined && typeof note !== "string") return reply.code(400).send({ error: "note must be a string" });
+      const binding: CollectionCredentialBinding = {
+        collection_id: id,
+        revision: expectedRevision,
+        members,
+        env: env as Record<string, string>,
+        bound_by: "human",
+        bound_at: utcnow(),
+        ...(note !== undefined ? { note } : {}),
+      };
+      try {
+        // Validate env names first: the UX-layer check that names the offender;
+        // the worker re-checks at injection time (the invariant).
+        for (const name of Object.keys(env as Record<string, unknown>)) validateCredentialEnvName(name);
+        for (const [name, key] of Object.entries(env as Record<string, unknown>)) {
+          if (typeof key !== "string" || key === "") throw new Error(`env "${name}" must name a credential key`);
+        }
+        const stored = credentials.putCollectionBinding(binding);
+        credentials.audit({
+          kind: "binding_put",
+          actor: "admin",
+          collection_id: id,
+          collection_revision: expectedRevision,
+          credential_keys: Object.values(stored.env),
+          ...(note !== undefined ? { note } : {}),
+        });
+        return { binding: stored, stale: false, stale_members: [], current_revision: collection.revision };
+      } catch (error) {
+        return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
+      }
+    });
+
+    app.delete("/api/collections/:id/credentials", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const existing = credentials.getCollectionBinding(id);
+      if (!existing) return reply.code(404).send({ error: `collection ${id} has no credential binding` });
+      credentials.deleteCollectionBinding(id);
+      credentials.audit({
+        kind: "binding_delete",
+        actor: "admin",
+        collection_id: id,
+        collection_revision: existing.revision,
+        credential_keys: Object.values(existing.env),
+      });
+      return reply.code(204).send();
+    });
+  }
 
   // Append-only audit log. kind=credential groups the credential/binding events.
   app.get("/api/audit", async (request, reply) => {

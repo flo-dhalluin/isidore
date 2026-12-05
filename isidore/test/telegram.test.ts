@@ -6,6 +6,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { ApprovalStore, type ApprovalCreateInput } from "../src/approvals.ts";
+import { CollectionRegistry, type ToolCollection } from "../src/collections.ts";
 import { MAX_UPLOAD_BYTES } from "../src/limits.ts";
 import { ModelCapabilities } from "../src/model-capabilities.ts";
 import { TaskStore, createTask, type Task } from "../src/store.ts";
@@ -199,6 +200,26 @@ async function withBot(
   }
 }
 
+/** Seed a pending global collection + its pending member tools directly. */
+function seedPendingCollection(
+  registry: ToolRegistry,
+  collections: CollectionRegistry,
+  name: string,
+  members: string[],
+): { collection: ToolCollection; toolIds: string[] } {
+  const toolIds = members.map(
+    (member) => registry.create(toolInput(member), { scope: "global", rootId: "t_a", taskId: "t_a", origin: "task" }).id,
+  );
+  const collection = collections.create(
+    { name, description: `collection ${name}` },
+    { scope: "global", rootId: "t_a", taskId: "t_a", origin: "task" },
+    { toolIds },
+  );
+  for (const toolId of toolIds) registry.setCollection(toolId, collection.id);
+  collections.requestPromotion(collection.id, "useful for every conversation");
+  return { collection, toolIds };
+}
+
 const finish = (store: TaskStore, task: Task, output = "done"): Task => {
   task.status = "succeeded";
   task.exit_code = 0;
@@ -206,6 +227,47 @@ const finish = (store: TaskStore, task: Task, output = "done"): Task => {
   store.update(task);
   return task;
 };
+
+async function withCollectionBot(
+  run: (ctx: {
+    bot: TelegramBot;
+    store: TaskStore;
+    registry: ToolRegistry;
+    collections: CollectionRegistry;
+    approvals: ApprovalStore;
+    api: Awaited<ReturnType<typeof fakeApi>>;
+    secret: string;
+  }) => Promise<void>,
+): Promise<void> {
+  const api = await fakeApi();
+  const dir = mkdtempSync(join(tmpdir(), "isidore-telegram-col-"));
+  const store = new TaskStore(join(dir, "tasks"), 10_000);
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const collections = new CollectionRegistry(join(dir, "collections"));
+  const approvals = new ApprovalStore(join(dir, "state"));
+  const runner = {
+    create: (prompt: string, overrides: Partial<Task> = {}) => {
+      const task = createTask(prompt, overrides);
+      store.add(task);
+      return task;
+    },
+    cancel: () => false,
+  };
+  const bot = new TelegramBot("123:abc", runner as any, store, new Set(["42"]), {
+    apiBase: api.base,
+    webhookUrl: "https://example.com/telegram/webhook",
+    registry,
+    collections,
+    approvals,
+  });
+  try {
+    await run({ bot, store, registry, collections, approvals, api, secret: deriveWebhookSecret("123:abc") });
+  } finally {
+    await bot.stop();
+    api.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 let updateId = 100;
 const message = (text: string, replyTo?: { fromId: number; text: string }) => ({
@@ -943,5 +1005,165 @@ test("Telegram photo handling gates on vision capability, rejects disguised SVG,
     await until(() => sent().length === 1);
     assert.match(sent()[0].body.text, /capabilities unavailable/);
     assert.equal(store.list(10).length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Part 5: grouped /tools lines + /approve <col-id> [revision]
+// ---------------------------------------------------------------------------
+
+test("/tools groups a pending collection's members under one line", async () => {
+  await withCollectionBot(async ({ bot, registry, collections, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const { collection, toolIds } = seedPendingCollection(registry, collections, "webcal", [
+      "list_events",
+      "search_events",
+      "create_event",
+    ]);
+    // An ungrouped pending tool still renders exactly as before.
+    const loose = registry.create(toolInput("loosetool"), { scope: "global", rootId: "t_a", taskId: "t_a", origin: "task" });
+    registry.requestPromotion(loose.id, "loose reason");
+
+    bot.handleWebhook(secret, message("/tools"));
+    await until(() => sent().length === 1);
+    const listing = sent()[0].body.text;
+    assert.match(listing, /Pending approval/);
+    // ONE collection line with the whole group summary.
+    assert.match(
+      listing,
+      new RegExp(`${collection.id}\\s+webcal\\s+rev 1 \\(3 tools: list_events, search_events, create_event\\)`),
+    );
+    assert.match(listing, /useful for every conversation/);
+    // Member tools are NOT listed individually (their ids never appear).
+    for (const toolId of toolIds) assert.ok(!listing.includes(toolId), `${toolId} should be grouped`);
+    // The ungrouped pending tool is still a normal line.
+    assert.ok(listing.includes(loose.id));
+    assert.ok(listing.includes("loosetool"));
+    assert.match(listing, /loose reason/);
+    // The hint keeps /approve <id> and mentions the collection form.
+    assert.match(listing, /\/approve &lt;id&gt;/);
+    assert.match(listing, /\/approve &lt;col-id&gt;/);
+  });
+});
+
+test("/tools groups an active global collection's members under one line", async () => {
+  await withCollectionBot(async ({ bot, registry, collections, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const toolIds = ["list_events", "create_event"].map(
+      (name) => registry.create(toolInput(name), { scope: "global", rootId: null, taskId: null, origin: "human" }).id,
+    );
+    const collection = collections.create(
+      { name: "webcal", description: "active collection" },
+      { scope: "global", rootId: null, taskId: null, origin: "human" },
+      { toolIds },
+    );
+    for (const toolId of toolIds) registry.setCollection(toolId, collection.id);
+
+    bot.handleWebhook(secret, message("/tools"));
+    await until(() => sent().length === 1);
+    const listing = sent()[0].body.text;
+    assert.match(listing, /Active global tools/);
+    assert.match(listing, new RegExp(`${collection.id}\\s+webcal\\s+rev 1 \\(2 tools: list_events, create_event\\)`));
+    for (const toolId of toolIds) assert.ok(!listing.includes(toolId), `${toolId} should be grouped`);
+  });
+});
+
+test("/approve <col_id> promotes the collection and ALL members to active+global+unowned", async () => {
+  await withCollectionBot(async ({ bot, registry, collections, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const { collection, toolIds } = seedPendingCollection(registry, collections, "webcal", [
+      "list_events",
+      "search_events",
+      "create_event",
+    ]);
+
+    bot.handleWebhook(secret, message(`/approve ${collection.id}`));
+    await until(() => sent().length >= 2);
+    // Name + revision echoed BEFORE applying, then the promoted member list.
+    assert.match(sent()[0].body.text, new RegExp(`Approving collection webcal rev 1 \\(${collection.id}, 3 tools\\)`));
+    assert.match(sent()[1].body.text, /Approved collection webcal/);
+    for (const name of ["list_events", "search_events", "create_event"]) assert.ok(sent()[1].body.text.includes(name));
+
+    const approved = collections.get(collection.id)!;
+    assert.equal(approved.status, "active");
+    assert.equal(approved.scope, "global");
+    assert.equal(approved.owner_root_id, null);
+    assert.equal(approved.owner_task_id, null);
+    for (const toolId of toolIds) {
+      const index = registry.getIndex(toolId)!;
+      assert.equal(index.status, "active");
+      assert.equal(index.scope, "global");
+      assert.equal(index.owner_root_id, null);
+      assert.equal(index.owner_task_id, null);
+    }
+  });
+});
+
+test("/approve <col_id> <stale revision> is refused and leaves the collection pending", async () => {
+  await withCollectionBot(async ({ bot, registry, collections, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const { collection, toolIds } = seedPendingCollection(registry, collections, "webcal", ["list_events", "create_event"]);
+    // A later member add/revision bump: a review of rev 1 is now stale.
+    collections.bumpRevision(collection.id);
+    assert.equal(collections.get(collection.id)?.revision, 2);
+
+    bot.handleWebhook(secret, message(`/approve ${collection.id} 1`));
+    await until(() => sent().length >= 2);
+    assert.match(sent()[0].body.text, new RegExp(`Approving collection webcal rev 2 \\(${collection.id}, 2 tools\\)`));
+    assert.match(sent()[1].body.text, /Not approved:.*reviewed revision 1/);
+    assert.equal(collections.get(collection.id)?.status, "pending_approval");
+    for (const toolId of toolIds) assert.equal(registry.getIndex(toolId)?.status, "pending_approval");
+  });
+});
+
+test("/approve pins the reviewed collection revision: a member update during the announcement is refused", async () => {
+  await withCollectionBot(async ({ bot, registry, collections, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const { collection, toolIds } = seedPendingCollection(registry, collections, "webcal", ["list_events", "create_event"]);
+
+    // Interpose on the announcement send: simulate an agent tool_update landing
+    // in the TOCTOU window before approveCollectionPromotion runs.
+    const realPost = (bot as unknown as { post: (...args: unknown[]) => Promise<boolean> }).post.bind(bot);
+    let bumped = false;
+    (bot as unknown as { post: (...args: unknown[]) => Promise<boolean> }).post = async (...args: unknown[]) => {
+      const result = await realPost(...args);
+      if (!bumped && String(args[1] ?? "").includes("Approving collection")) {
+        bumped = true;
+        registry.update(toolIds[0], toolInput("list_events"));
+        collections.bumpRevision(collection.id);
+      }
+      return result;
+    };
+
+    bot.handleWebhook(secret, message(`/approve ${collection.id}`));
+    await until(() => sent().length >= 2);
+    assert.match(sent()[1].body.text, /Not approved:.*reviewed revision 1/);
+    // The unreviewed revision must NOT have been activated.
+    assert.equal(collections.get(collection.id)?.status, "pending_approval");
+    assert.equal(collections.get(collection.id)?.revision, 2);
+    for (const toolId of toolIds) assert.equal(registry.getIndex(toolId)?.status, "pending_approval");
+  });
+});
+
+test("/approve <col_id> rejects a non-positive revision argument", async () => {
+  await withCollectionBot(async ({ bot, registry, collections, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const { collection } = seedPendingCollection(registry, collections, "webcal", ["list_events"]);
+    bot.handleWebhook(secret, message(`/approve ${collection.id} 0`));
+    await until(() => sent().length === 1);
+    assert.match(sent()[0].body.text, /Revision must be a positive integer/);
+    assert.equal(collections.get(collection.id)?.status, "pending_approval");
+  });
+});
+
+test("/approve col_… without a collection registry reports it is not configured", async () => {
+  await withBot(async ({ bot, registry, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    // The tool registry IS configured, so the error is specifically about the
+    // missing collection registry.
+    registry.create(toolInput("pendingtool"), { scope: "global", rootId: "t_a", taskId: "t_a", origin: "task" });
+    bot.handleWebhook(secret, message("/approve col_abcdef012345"));
+    await until(() => sent().length === 1);
+    assert.match(sent()[0].body.text, /Collection registry is not configured\./);
   });
 });

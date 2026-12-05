@@ -4,8 +4,11 @@
  * Two separate 0600 files under the state dir keep the concerns apart:
  *
  *   <stateDir>/credentials.json          kind: "secret" | "config" records
- *   <stateDir>/credential-bindings.json  tool -> env mapping, pinned to a
- *                                        reviewed tool version + source hash
+ *   <stateDir>/credential-bindings.json  { bindings, collectionBindings }:
+ *                                        per-tool env mappings pinned to a
+ *                                        reviewed version + source hash, and
+ *                                        per-collection grants pinned to a
+ *                                        reviewed revision + member snapshot
  *   <stateDir>/audit.jsonl               append-only audit trail (0600)
  *
  * Neither file is ever added to the Landlock sandbox `--ro`/`--rx` rules, so a
@@ -69,6 +72,27 @@ export interface CredentialBinding {
 }
 
 /**
+ * Human-owned grant of stored credentials to ONE reviewed collection
+ * snapshot (docs/briefs/tool-collections-plan.md). Pins the collection
+ * revision PLUS the exact (version, source_sha256) of every member tool the
+ * human reviewed. Never follows live membership or current_version: a later
+ * member add/update fails closed for ONLY that tool (no pin / pin mismatch)
+ * while untouched members keep working, until a human re-binds.
+ */
+export interface CollectionCredentialBinding {
+  collection_id: string;
+  /** Collection revision at the time of human review. */
+  revision: number;
+  /** Exact (version, source_sha256) of every member tool the human reviewed. */
+  members: Record<string, { version: number; source_sha256: string }>;
+  /** env var name -> credential key. Names validated per §1.2.4. */
+  env: Record<string, string>;
+  bound_by: "human";
+  bound_at: string;
+  note?: string;
+}
+
+/**
  * One env var the service injects into a bound command tool's child process.
  * `kind` lets the worker redact only `secret` values — redacting a `config`
  * value like "main" or "v2" would mangle legitimate output.
@@ -112,6 +136,9 @@ export interface AuditEntry {
   tool_id?: string;
   tool_version?: number;
   source_sha256?: string;
+  /** Collection grant: the collection id + reviewed revision (never values). */
+  collection_id?: string;
+  collection_revision?: number;
   /** KEYS only, never values. */
   credential_keys?: string[];
   approval_id?: string;
@@ -211,6 +238,7 @@ export class CredentialStore {
   private readonly auditPath: string;
   private readonly credentials = new Map<string, CredentialRecord>();
   private readonly bindings = new Map<string, CredentialBinding>();
+  private readonly collectionBindings = new Map<string, CollectionCredentialBinding>();
 
   constructor(stateDir: string) {
     mkdirSync(stateDir, { recursive: true });
@@ -250,10 +278,24 @@ export class CredentialStore {
       if (existsSync(this.bindingsPath)) {
         const parsed = JSON.parse(readFileSync(this.bindingsPath, "utf8")) as Record<string, unknown>;
         if (parsed && typeof parsed === "object") {
-          for (const value of Object.values(parsed)) {
+          // Current format: { bindings: {...}, collectionBindings: {...} }.
+          // Legacy format: a flat Record<tool_id, CredentialBinding> — migrate
+          // it on load (the next write persists the new shape).
+          const wrapped = Object.prototype.hasOwnProperty.call(parsed, "bindings") || Object.prototype.hasOwnProperty.call(parsed, "collectionBindings");
+          const rawBindings = wrapped ? (parsed.bindings as Record<string, unknown> | undefined) ?? {} : parsed;
+          for (const value of Object.values(rawBindings)) {
             const binding = value as Partial<CredentialBinding>;
             if (binding && typeof binding.tool_id === "string" && Number.isInteger(binding.version)) {
               this.bindings.set(binding.tool_id, binding as CredentialBinding);
+            }
+          }
+          if (wrapped) {
+            const rawCollections = (parsed.collectionBindings as Record<string, unknown> | undefined) ?? {};
+            for (const value of Object.values(rawCollections)) {
+              const binding = value as Partial<CollectionCredentialBinding>;
+              if (binding && typeof binding.collection_id === "string" && Number.isInteger(binding.revision) && binding.members && typeof binding.members === "object") {
+                this.collectionBindings.set(binding.collection_id, binding as CollectionCredentialBinding);
+              }
             }
           }
         }
@@ -270,7 +312,8 @@ export class CredentialStore {
 
   private writeBindings(): void {
     const sorted = Object.fromEntries([...this.bindings.entries()].sort(([a], [b]) => a.localeCompare(b)));
-    writePrivate(this.bindingsPath, `${JSON.stringify(sorted, null, 2)}\n`);
+    const sortedCollections = Object.fromEntries([...this.collectionBindings.entries()].sort(([a], [b]) => a.localeCompare(b)));
+    writePrivate(this.bindingsPath, `${JSON.stringify({ bindings: sorted, collectionBindings: sortedCollections }, null, 2)}\n`);
   }
 
   // --- credential/config CRUD ------------------------------------------------
@@ -397,6 +440,92 @@ export class CredentialStore {
   /** Bindings referencing a credential key (used by DELETE ...?force=1 guard). */
   bindingsForCredential(key: string): CredentialBinding[] {
     return this.listBindings().filter((binding) => Object.values(binding.env).includes(key));
+  }
+
+  // --- collection bindings -----------------------------------------------------
+
+  /**
+   * Create or replace the binding for a collection snapshot. Validates the
+   * revision, every member pin and every env name/key (same rules as
+   * per-tool bindings). The member snapshot is taken by the API layer from
+   * the registry at review time; the store only validates its shape.
+   */
+  putCollectionBinding(binding: CollectionCredentialBinding): CollectionCredentialBinding {
+    if (!binding || typeof binding.collection_id !== "string" || binding.collection_id === "") {
+      throw new Error("binding.collection_id is required");
+    }
+    if (!Number.isInteger(binding.revision) || binding.revision <= 0) {
+      throw new Error("binding.revision must be a positive integer");
+    }
+    if (!binding.members || typeof binding.members !== "object" || Array.isArray(binding.members)) {
+      throw new Error("binding.members must be an object mapping tool ids to {version, source_sha256}");
+    }
+    for (const [toolId, pin] of Object.entries(binding.members)) {
+      if (!pin || typeof pin !== "object" || !Number.isInteger(pin.version) || pin.version <= 0) {
+        throw new Error(`binding.members["${toolId}"].version must be a positive integer`);
+      }
+      if (typeof pin.source_sha256 !== "string" || pin.source_sha256 === "") {
+        throw new Error(`binding.members["${toolId}"].source_sha256 is required`);
+      }
+    }
+    if (!binding.env || typeof binding.env !== "object" || Array.isArray(binding.env)) {
+      throw new Error("binding.env must be an object mapping env names to credential keys");
+    }
+    const env = binding.env as Record<string, unknown>;
+    if (Object.keys(env).length === 0) {
+      throw new Error("binding.env must map at least one env name (use DELETE to unbind)");
+    }
+    for (const [name, value] of Object.entries(env)) {
+      validateCredentialEnvName(name);
+      if (typeof value !== "string" || value === "") {
+        throw new Error(`binding.env["${name}"] must name a credential key`);
+      }
+      if (!this.credentials.has(value)) {
+        throw new Error(`binding.env["${name}"] references unknown credential "${value}"`);
+      }
+    }
+    const stored: CollectionCredentialBinding = {
+      collection_id: binding.collection_id,
+      revision: binding.revision,
+      members: Object.fromEntries(
+        Object.entries(binding.members).map(([toolId, pin]) => [toolId, { version: pin.version, source_sha256: pin.source_sha256 }]),
+      ),
+      env: Object.fromEntries(Object.entries(env).map(([name, value]) => [name, value as string])),
+      bound_by: "human",
+      bound_at: typeof binding.bound_at === "string" && binding.bound_at !== "" ? binding.bound_at : utcnow(),
+      ...(typeof binding.note === "string" ? { note: binding.note } : {}),
+    };
+    this.collectionBindings.set(stored.collection_id, stored);
+    this.writeBindings();
+    return stored;
+  }
+
+  getCollectionBinding(collectionId: string): CollectionCredentialBinding | undefined {
+    return this.collectionBindings.get(collectionId);
+  }
+
+  listCollectionBindings(): CollectionCredentialBinding[] {
+    return [...this.collectionBindings.values()].sort((a, b) => a.collection_id.localeCompare(b.collection_id));
+  }
+
+  deleteCollectionBinding(collectionId: string): boolean {
+    if (!this.collectionBindings.delete(collectionId)) return false;
+    this.writeBindings();
+    return true;
+  }
+
+  /** Collection bindings referencing a credential key. */
+  collectionBindingsForCredential(key: string): CollectionCredentialBinding[] {
+    return this.listCollectionBindings().filter((binding) => Object.values(binding.env).includes(key));
+  }
+
+  /**
+   * Every binding (per-tool AND collection) referencing a credential key.
+   * Used by DELETE /api/credentials/:key: a collection grant pins the secret
+   * just as hard as a per-tool one.
+   */
+  referencesCredential(key: string): { tools: CredentialBinding[]; collections: CollectionCredentialBinding[] } {
+    return { tools: this.bindingsForCredential(key), collections: this.collectionBindingsForCredential(key) };
   }
 
   // --- audit -----------------------------------------------------------------

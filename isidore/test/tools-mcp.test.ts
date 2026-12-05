@@ -27,10 +27,14 @@ import {
   type AgentSession,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import Fastify from "fastify";
+import { CollectionRegistry } from "../src/collections.ts";
 import { tasksDir, toolCacheDir, toolsDir, type Settings } from "../src/config.ts";
 import { createApp } from "../src/server.ts";
 import { createTask } from "../src/store.ts";
+import { TokenRegistry } from "../src/tokens.ts";
 import { builtinManifests, ToolRegistry, type ToolManifest } from "../src/tools.ts";
+import { registerToolsMcp } from "../src/tools-mcp.ts";
 
 const ADMIN = "test-token";
 const adminAuth = { authorization: `Bearer ${ADMIN}` };
@@ -129,6 +133,10 @@ test("protocol: initialize, notifications, ping, tools/list, 405s, batches, sess
     const list = await post(app, token, rpc("tools/list"));
     const names = list.json().result.tools.map((tool: { name: string }) => tool.name);
     assert.deepEqual(names.sort(), [
+      "collection_create",
+      "collection_get",
+      "collection_list",
+      "collection_request_promotion",
       "tool_create",
       "tool_disable",
       "tool_get",
@@ -870,6 +878,563 @@ test("real Pi MCP client: roundtrip + same-turn create/disable through the neste
   } finally {
     process.env = saved;
     real?.dispose();
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- tool collections (docs/briefs/tool-collections-plan.md Part 2) ----------
+
+/** NESTED ToolInput shape used by collection_create's `tools` array. */
+const nestedCommand = (name: string, overrides: Record<string, unknown> = {}) => ({
+  name,
+  kind: "command",
+  description: `member tool ${name}`,
+  input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  command: { argv: ["echo", "{{text}}"], files: { "run.sh": `#!/bin/sh\necho ${name}\n` } },
+  ...overrides,
+});
+
+/** Reload the collection registry from disk to assert persisted revision state. */
+const collectionsFor = (settings: Settings) => new CollectionRegistry(join(settings.stateDir, "collections"));
+
+test("collection_create: one-shot members, inherited credentials, revision 1", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { rootId, token } = conversation(tokens);
+  try {
+    const result = await call(app, token, "collection_create", {
+      name: "webcal",
+      description: "WebCal calendar tools",
+      required_credentials: ["WEBCAL_URL", "WEBCAL_PASSWORD"],
+      tools: [nestedCommand("list_events"), nestedCommand("create_event", { required_credentials: ["EVENT_TOKEN"] })],
+    });
+    assert.ok(!result.isError, JSON.stringify(result));
+    const { collection, tools } = result.structuredContent as { collection: any; tools: ToolManifest[] };
+    assert.match(collection.id, /^col_[0-9a-f]{12}$/);
+    assert.equal(collection.revision, 1);
+    assert.equal(collection.scope, "conversation");
+    assert.equal(collection.status, "active");
+    assert.equal(collection.owner_root_id, rootId);
+    assert.equal(tools.length, 2);
+    assert.deepEqual(collection.tool_ids, tools.map((manifest) => manifest.id));
+    assert.deepEqual(collection.required_credentials, ["WEBCAL_URL", "WEBCAL_PASSWORD"]);
+
+    const registry = new ToolRegistry(toolsDir(settings), {});
+    for (const manifest of tools) {
+      const index = registry.getIndex(manifest.id)!;
+      assert.equal(index.collection_id, collection.id);
+      assert.equal(index.owner_root_id, rootId);
+      assert.equal(index.status, "active");
+    }
+    // A member that omitted required_credentials inherited the collection's;
+    // the other kept its explicit list.
+    const listEvents = tools.find((manifest) => manifest.name === "list_events")!;
+    const createEvent = tools.find((manifest) => manifest.name === "create_event")!;
+    assert.deepEqual(listEvents.required_credentials, ["WEBCAL_URL", "WEBCAL_PASSWORD"]);
+    assert.deepEqual(createEvent.required_credentials, ["EVENT_TOKEN"]);
+    // Active command members were staged for the caller.
+    assert.ok(existsSync(join(toolCacheDir(settings), rootId, listEvents.id, "1", "run.sh")));
+
+    // Persisted with the exact batch and revision 1 (no addMember bumps).
+    const persisted = collectionsFor(settings).get(collection.id)!;
+    assert.equal(persisted.revision, 1);
+    assert.deepEqual(persisted.tool_ids, tools.map((manifest) => manifest.id));
+
+    // collection_get joins each member with its live index state.
+    const got = await call(app, token, "collection_get", { id: collection.id });
+    assert.ok(!got.isError);
+    assert.equal(got.structuredContent.collection.id, collection.id);
+    assert.equal(got.structuredContent.tools.length, 2);
+    for (const entry of got.structuredContent.tools) {
+      assert.equal(entry.index.collection_id, collection.id);
+      assert.equal(entry.manifest.id, entry.index.id);
+    }
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_create: a member failure rolls the whole batch back (no partial collection)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const result = await call(app, token, "collection_create", {
+      name: "broken",
+      description: "d",
+      tools: [nestedCommand("good_member"), nestedCommand("bad_member", { command: { argv: [], files: {} } })],
+    });
+    assert.equal(result.isError, true);
+    // Neither the earlier member nor the collection survives.
+    const registry = new ToolRegistry(toolsDir(settings), {});
+    assert.ok(!registry.list().some((index) => index.name === "good_member"));
+    assert.equal(collectionsFor(settings).list().length, 0);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_create with collection_id: joins members, inherits scope/credentials, bumps revision", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", {
+      name: "cal",
+      description: "d",
+      required_credentials: ["CAL_URL"],
+      tools: [nestedCommand("list_events")],
+    });
+    const collectionId = created.structuredContent.collection.id as string;
+    const firstId = created.structuredContent.tools[0].id as string;
+    assert.equal(created.structuredContent.collection.revision, 1);
+
+    const joined = await call(app, token, "tool_create", createArgs("search_events", { collection_id: collectionId }));
+    assert.ok(!joined.isError, JSON.stringify(joined));
+    const { manifest, collection } = joined.structuredContent as { manifest: ToolManifest; collection: any };
+    assert.equal(collection.id, collectionId);
+    assert.equal(collection.revision, 2);
+    assert.deepEqual(collection.tool_ids, [firstId, manifest.id]);
+    // Scope defaulted to the collection's and credentials were inherited.
+    const registry = new ToolRegistry(toolsDir(settings), {});
+    assert.equal(registry.getIndex(manifest.id)!.collection_id, collectionId);
+    assert.equal(registry.getIndex(manifest.id)!.scope, "conversation");
+    assert.deepEqual(manifest.required_credentials, ["CAL_URL"]);
+
+    // Scope must match when supplied explicitly.
+    const mismatch = await call(app, token, "tool_create", createArgs("mismatch", { collection_id: collectionId, scope: "task" }));
+    assert.equal(mismatch.isError, true);
+    assert.match(mismatch.content[0].text!, /must match collection scope/);
+    const matching = await call(app, token, "tool_create", createArgs("matching", { collection_id: collectionId, scope: "conversation" }));
+    assert.ok(!matching.isError, JSON.stringify(matching));
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collections: another conversation gets unknown collection and cannot join", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const { app, tokens } = await createApp(settingsFor(dir));
+  const a = conversation(tokens);
+  const b = conversation(tokens);
+  try {
+    const created = await call(app, a.token, "collection_create", { name: "private", description: "d" });
+    const id = created.structuredContent.collection.id as string;
+    for (const [name, args] of [
+      ["collection_get", { id }],
+      ["collection_request_promotion", { id, reason: "mine now" }],
+    ] as const) {
+      const result = await call(app, b.token, name, args);
+      assert.equal(result.isError, true, name);
+      assert.match(result.content[0].text!, /unknown collection/);
+    }
+    const join = await call(app, b.token, "tool_create", createArgs("intruder", { collection_id: id }));
+    assert.equal(join.isError, true);
+    assert.match(join.content[0].text!, /unknown collection/);
+    const listB = await call(app, b.token, "collection_list");
+    assert.ok(!listB.structuredContent.collections.some((collection: any) => collection.id === id));
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_update on a member bumps the collection revision; collection_id is create-only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", { name: "cal", description: "d", tools: [nestedCommand("list_events")] });
+    const collectionId = created.structuredContent.collection.id as string;
+    const toolId = created.structuredContent.tools[0].id as string;
+    assert.equal(collectionsFor(settings).get(collectionId)!.revision, 1);
+
+    const updated = await call(app, token, "tool_update", { id: toolId, description: "v2" });
+    assert.ok(!updated.isError, JSON.stringify(updated));
+    assert.equal(updated.structuredContent.manifest.version, 2);
+    assert.equal(collectionsFor(settings).get(collectionId)!.revision, 2);
+
+    const rejected = await call(app, token, "tool_update", { id: toolId, collection_id: collectionId });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text!, /create-only/);
+    assert.equal(collectionsFor(settings).get(collectionId)!.revision, 2);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_remove drops collection membership and bumps the revision", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", {
+      name: "cal",
+      description: "d",
+      tools: [nestedCommand("list_events"), nestedCommand("search_events")],
+    });
+    const collectionId = created.structuredContent.collection.id as string;
+    const [first, second] = created.structuredContent.tools as ToolManifest[];
+    const removed = await call(app, token, "tool_remove", { id: first.id });
+    assert.ok(!removed.isError, JSON.stringify(removed));
+    const collection = collectionsFor(settings).get(collectionId)!;
+    assert.equal(collection.revision, 2);
+    assert.deepEqual(collection.tool_ids, [second.id]);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_request_promotion: collection AND every member become pending_approval with the reason", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", {
+      name: "cal",
+      description: "d",
+      tools: [nestedCommand("list_events"), nestedCommand("search_events")],
+    });
+    const collectionId = created.structuredContent.collection.id as string;
+    const members = created.structuredContent.tools as ToolManifest[];
+
+    const noReason = await call(app, token, "collection_request_promotion", { id: collectionId, reason: "  " });
+    assert.equal(noReason.isError, true);
+
+    const promoted = await call(app, token, "collection_request_promotion", { id: collectionId, reason: "share the calendar" });
+    assert.ok(!promoted.isError, JSON.stringify(promoted));
+    assert.equal(promoted.structuredContent.collection.status, "pending_approval");
+    assert.equal(promoted.structuredContent.collection.promotion_reason, "share the calendar");
+    assert.deepEqual(
+      promoted.structuredContent.tools,
+      members.map((manifest) => ({ id: manifest.id, name: manifest.name, status: "pending_approval" })),
+    );
+
+    const persisted = collectionsFor(settings).get(collectionId)!;
+    assert.equal(persisted.status, "pending_approval");
+    assert.equal(persisted.promotion_reason, "share the calendar");
+    const registry = new ToolRegistry(toolsDir(settings), {});
+    for (const manifest of members) {
+      assert.equal(registry.getIndex(manifest.id)!.status, "pending_approval");
+      assert.equal(registry.getIndex(manifest.id)!.promotion_reason, "share the calendar");
+    }
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_list/get visibility: own pending visible, other conversation hidden, active globals visible", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const { app, tokens } = await createApp(settingsFor(dir));
+  const a = conversation(tokens);
+  const b = conversation(tokens);
+  try {
+    const aPending = await call(app, a.token, "collection_create", {
+      name: "a-pending",
+      description: "d",
+      scope: "global",
+      tools: [nestedCommand("a_tool")],
+    });
+    const aId = aPending.structuredContent.collection.id as string;
+    assert.equal(aPending.structuredContent.collection.status, "pending_approval");
+    const bOwn = await call(app, b.token, "collection_create", { name: "b-own", description: "d" });
+    const bId = bOwn.structuredContent.collection.id as string;
+    const createdGlobal = await call(app, ADMIN, "collection_create", { name: "human-global", description: "d" });
+    const globalId = createdGlobal.structuredContent.collection.id as string;
+    assert.equal(createdGlobal.structuredContent.collection.status, "active");
+
+    const listA = await call(app, a.token, "collection_list");
+    const idsA = listA.structuredContent.collections.map((collection: any) => collection.id);
+    assert.ok(idsA.includes(aId));
+    assert.ok(idsA.includes(globalId));
+    assert.ok(!idsA.includes(bId));
+
+    const listB = await call(app, b.token, "collection_list");
+    const idsB = listB.structuredContent.collections.map((collection: any) => collection.id);
+    assert.ok(idsB.includes(bId));
+    assert.ok(idsB.includes(globalId));
+    assert.ok(!idsB.includes(aId));
+
+    const getHidden = await call(app, b.token, "collection_get", { id: aId });
+    assert.equal(getHidden.isError, true);
+    assert.match(getHidden.content[0].text!, /unknown collection/);
+    const getGlobal = await call(app, b.token, "collection_get", { id: globalId });
+    assert.ok(!getGlobal.isError);
+    assert.equal(getGlobal.structuredContent.collection.id, globalId);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_create global from a task is pending + keeps ownership; admin creates active unowned globals", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { rootId, task, token } = conversation(tokens);
+  try {
+    // Task + global: born pending, creator keeps ownership, member not runnable.
+    const agentGlobal = await call(app, token, "collection_create", {
+      name: "agent-global",
+      description: "d",
+      scope: "global",
+      tools: [nestedCommand("agent_tool")],
+    });
+    assert.ok(!agentGlobal.isError, JSON.stringify(agentGlobal));
+    const agentCollection = agentGlobal.structuredContent.collection;
+    const agentTool = agentGlobal.structuredContent.tools[0] as ToolManifest;
+    assert.equal(agentCollection.scope, "global");
+    assert.equal(agentCollection.status, "pending_approval");
+    assert.equal(agentCollection.owner_root_id, rootId);
+    assert.equal(agentTool.scope, "global");
+    assert.equal(agentTool.status, "pending_approval");
+    const registry = new ToolRegistry(toolsDir(settings), {});
+    assert.ok(!registry.resolveFor({ rootId, taskId: task.id }).some((resolved) => resolved.manifest.id === agentTool.id));
+    // Another conversation cannot see the pending global collection.
+    const other = conversation(tokens);
+    const listOther = await call(app, other.token, "collection_list");
+    assert.ok(!listOther.structuredContent.collections.some((collection: any) => collection.id === agentCollection.id));
+
+    // Admin global: active + unowned, members active global, visible to tasks.
+    const adminGlobal = await call(app, ADMIN, "collection_create", {
+      name: "human-collection",
+      description: "d",
+      tools: [nestedCommand("human_member")],
+    });
+    assert.ok(!adminGlobal.isError, JSON.stringify(adminGlobal));
+    const adminCollection = adminGlobal.structuredContent.collection;
+    const adminMember = adminGlobal.structuredContent.tools[0] as ToolManifest;
+    assert.equal(adminCollection.scope, "global");
+    assert.equal(adminCollection.status, "active");
+    assert.equal(adminCollection.owner_root_id, null);
+    assert.equal(adminCollection.owner_task_id, null);
+    assert.equal(adminMember.scope, "global");
+    assert.equal(adminMember.status, "active");
+    const reloadedRegistry = new ToolRegistry(toolsDir(settings), {});
+    assert.equal(reloadedRegistry.getIndex(adminMember.id)!.owner_root_id, null);
+    assert.equal(reloadedRegistry.getIndex(adminMember.id)!.collection_id, adminCollection.id);
+    const got = await call(app, token, "collection_get", { id: adminCollection.id });
+    assert.ok(!got.isError);
+    // Admin may not author conversation-scoped collections.
+    const bad = await call(app, ADMIN, "collection_create", { name: "bad", description: "d", scope: "conversation" });
+    assert.equal(bad.isError, true);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_request_promotion cannot demote an individually approved global member", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", {
+      name: "cal",
+      description: "d",
+      tools: [nestedCommand("list_events"), nestedCommand("search_events")],
+    });
+    const collectionId = created.structuredContent.collection.id as string;
+    const [member1, member2] = created.structuredContent.tools as ToolManifest[];
+
+    // Promote ONE member on its own and have a human approve it: it is now a
+    // live, unowned global while its id still sits in the collection.
+    const requested = await call(app, token, "tool_request_promotion", { id: member1.id, reason: "useful on its own" });
+    assert.ok(!requested.isError, JSON.stringify(requested));
+    const approved = await app.inject({
+      method: "POST",
+      url: `/api/tools/${member1.id}/approve`,
+      headers: adminAuth,
+      payload: { expected_version: 1 },
+    });
+    assert.equal(approved.statusCode, 200);
+    assert.equal(approved.json().index.status, "active");
+    assert.equal(approved.json().index.scope, "global");
+    assert.equal(approved.json().index.owner_root_id, null);
+
+    // The collection owner must NOT be able to demote the live global back.
+    const denied = await call(app, token, "collection_request_promotion", { id: collectionId, reason: "mine now" });
+    assert.equal(denied.isError, true);
+    assert.match(denied.content[0].text!, /global/);
+
+    const registry = new ToolRegistry(toolsDir(settings), {});
+    const after1 = registry.getIndex(member1.id)!;
+    assert.equal(after1.status, "active");
+    assert.equal(after1.scope, "global");
+    assert.equal(after1.owner_root_id, null);
+    const after2 = registry.getIndex(member2.id)!;
+    assert.equal(after2.status, "active");
+    assert.equal(after2.scope, "conversation");
+    // Pre-flight mutated nothing: the collection did not flip to pending_approval.
+    assert.equal(collectionsFor(settings).get(collectionId)!.status, "active");
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_request_promotion cannot resurrect a human-disabled global member", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", {
+      name: "cal",
+      description: "d",
+      tools: [nestedCommand("list_events"), nestedCommand("search_events")],
+    });
+    const collectionId = created.structuredContent.collection.id as string;
+    const [member1] = created.structuredContent.tools as ToolManifest[];
+
+    // Individually promote + approve, then a human disables it.
+    await call(app, token, "tool_request_promotion", { id: member1.id, reason: "standalone" });
+    const approved = await app.inject({
+      method: "POST",
+      url: `/api/tools/${member1.id}/approve`,
+      headers: adminAuth,
+      payload: { expected_version: 1 },
+    });
+    assert.equal(approved.statusCode, 200);
+    const disabled = await app.inject({ method: "POST", url: `/api/tools/${member1.id}/disable`, headers: adminAuth });
+    assert.equal(disabled.statusCode, 200);
+
+    // Promotion must refuse rather than re-enable the disabled global.
+    const denied = await call(app, token, "collection_request_promotion", { id: collectionId, reason: "come back" });
+    assert.equal(denied.isError, true);
+    assert.match(denied.content[0].text!, /global/);
+    assert.equal(new ToolRegistry(toolsDir(settings), {}).getIndex(member1.id)!.status, "disabled");
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_create into another task's task-scoped collection is refused", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const parent = conversation(tokens);
+  // A sibling task in the SAME conversation: rootId(task) = thread_id ?? id.
+  const siblingTask = createTask("sibling", { thread_id: parent.rootId });
+  const siblingToken = tokens.issue(siblingTask);
+  try {
+    // Parent owns an EMPTY task-scoped collection.
+    const created = await call(app, parent.token, "collection_create", { name: "taskcal", description: "d", scope: "task" });
+    const taskCollectionId = created.structuredContent.collection.id as string;
+    assert.equal(created.structuredContent.collection.owner_task_id, parent.task.id);
+
+    // Root matches but the task does not: the sibling must be refused, or the
+    // member would be invisible to the owning task (task scope matches
+    // owner_task_id only in resolveFor).
+    const intruder = await call(app, siblingToken, "tool_create", createArgs("sibling_tool", { collection_id: taskCollectionId }));
+    assert.equal(intruder.isError, true);
+    assert.match(intruder.content[0].text!, /another task/);
+
+    // The owning task can still add its own member.
+    const member = await call(app, parent.token, "tool_create", createArgs("parent_tool", { collection_id: taskCollectionId }));
+    assert.ok(!member.isError, JSON.stringify(member));
+    assert.equal(member.structuredContent.collection.revision, 2);
+
+    // Conversation-scoped collections stay shareable across the conversation.
+    const conv = await call(app, parent.token, "collection_create", { name: "convcal", description: "d" });
+    const convCollectionId = conv.structuredContent.collection.id as string;
+    const siblingJoin = await call(app, siblingToken, "tool_create", createArgs("conv_tool", { collection_id: convCollectionId }));
+    assert.ok(!siblingJoin.isError, JSON.stringify(siblingJoin));
+    assert.equal(siblingJoin.structuredContent.collection.id, convCollectionId);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_create rolls back the collection record when cache staging fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  try {
+    // Replace the cache root with a regular file so stageToolCache's
+    // mkdirSync fails with ENOTDIR.
+    rmSync(toolCacheDir(settings), { recursive: true, force: true });
+    writeFileSync(toolCacheDir(settings), "not a directory");
+
+    const failed = await call(app, token, "collection_create", {
+      name: "staged",
+      description: "d",
+      tools: [nestedCommand("staged_member")],
+    });
+    assert.equal(failed.isError, true);
+    assert.equal(collectionsFor(settings).list().length, 0);
+    assert.equal(new ToolRegistry(toolsDir(settings), {}).list().length, 0);
+
+    // Recover and retry the SAME name: the rollback freed it, revision 1.
+    rmSync(toolCacheDir(settings), { force: true });
+    mkdirSync(toolCacheDir(settings), { recursive: true });
+    const retried = await call(app, token, "collection_create", {
+      name: "staged",
+      description: "d",
+      tools: [nestedCommand("staged_member")],
+    });
+    assert.ok(!retried.isError, JSON.stringify(retried));
+    assert.equal(retried.structuredContent.collection.revision, 1);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("member update/remove without a collection registry fails closed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  // Bare harness: the MCP is registered WITHOUT a collection registry, as an
+  // embedder might, while the tool already belongs to a persisted collection.
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const task = createTask("no-collections");
+  const owner = { scope: "conversation" as const, rootId: task.id, taskId: task.id, origin: "web" };
+  const manifest = registry.create(
+    {
+      name: "noregbuild",
+      kind: "command",
+      description: "d",
+      input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      command: { argv: ["echo", "{{text}}"], files: { "run.sh": "#!/bin/sh\necho hello\n" } },
+    },
+    owner,
+  );
+  const collection = collections.create({ name: "noreg", description: "d" }, owner, { toolIds: [manifest.id] });
+  registry.setCollection(manifest.id, collection.id);
+
+  const tokens = new TokenRegistry();
+  const token = tokens.issue(task);
+  const app = Fastify();
+  registerToolsMcp(app, { registry, tokens, adminToken: ADMIN, toolCacheRoot: join(dir, "cache") });
+  try {
+    const updated = await call(app, token, "tool_update", { id: manifest.id, description: "changed" });
+    assert.equal(updated.isError, true);
+    assert.match(updated.content[0].text!, /collection registry/);
+    const removed = await call(app, token, "tool_remove", { id: manifest.id });
+    assert.equal(removed.isError, true);
+    assert.match(removed.content[0].text!, /collection registry/);
+    // Nothing mutated: the tool still exists and the collection is at revision 1.
+    assert.ok(registry.getIndex(manifest.id));
+    assert.equal(collectionsFor(settings).get(collection.id)!.revision, 1);
+  } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });
   }

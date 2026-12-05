@@ -16,10 +16,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { CollectionRegistry } from "../src/collections.ts";
 import { toolCacheDir, toolsDir, type Settings } from "../src/config.ts";
 import { createRegistryExtension } from "../src/registry-extension.ts";
 import { createApp } from "../src/server.ts";
-import { ToolRegistry } from "../src/tools.ts";
+import { ToolRegistry, type ToolScope } from "../src/tools.ts";
 
 const ADMIN = "test-token";
 const adminAuth = { authorization: `Bearer ${ADMIN}` };
@@ -855,6 +856,480 @@ test("admin creates command + extension tools via POST /api/tools (human origin,
     const viaMcp = await call(app, a.token, "tool_create", { name: "extmcp", kind: "extension", description: "d" });
     assert.equal(viaMcp.isError, true);
     assert.match(viaMcp.content[0].text!, /POST \/api\/tools/);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Part 3: collection lifecycle & single approval -------------------------
+
+const COLLECTION_OWNER = { rootId: "t_col_owner", taskId: "t_col_task" };
+
+function directToolInput(name: string) {
+  return {
+    name,
+    kind: "command" as const,
+    description: `test tool ${name}`,
+    input_schema: { type: "object", properties: {} },
+    command: { argv: ["echo", "hi"], files: { "run.sh": "#!/bin/sh\necho hi\n" } },
+  };
+}
+
+/**
+ * Seed a collection and its member tools DIRECTLY on disk (the MCP
+ * collection_create operation is built concurrently). Global members are born
+ * pending_approval with creator ownership, matching an agent-requested
+ * promotion; conversation-scoped collections are active immediately.
+ */
+function seedCollection(settings: Settings, name: string, members: string[], scope: ToolScope = "global") {
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const toolIds = members.map(
+    (member) => registry.create(directToolInput(member), { scope, rootId: COLLECTION_OWNER.rootId, taskId: COLLECTION_OWNER.taskId, origin: "web" }).id,
+  );
+  const collection = collections.create(
+    { name, description: `collection ${name}` },
+    { scope, rootId: COLLECTION_OWNER.rootId, taskId: COLLECTION_OWNER.taskId, origin: "web" },
+    { toolIds },
+  );
+  for (const toolId of toolIds) registry.setCollection(toolId, collection.id);
+  return { collection, toolIds, registry, collections };
+}
+
+test("POST /api/collections/:id/approve promotes the collection and ALL members atomically", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const { collection, toolIds } = seedCollection(settings, "webcal", ["list-events", "create_event"]);
+  const { app } = await createApp(settings);
+  try {
+    const approved = await app.inject({
+      method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 1 },
+    });
+    assert.equal(approved.statusCode, 200, approved.body);
+    const body = approved.json();
+    assert.equal(body.collection.status, "active");
+    assert.equal(body.collection.scope, "global");
+    assert.equal(body.collection.owner_root_id, null);
+    assert.equal(body.collection.owner_task_id, null);
+    assert.equal(body.members.length, 2);
+    for (const member of body.members) {
+      assert.equal(member.status, "active");
+      assert.equal(member.scope, "global");
+      assert.equal(member.owner_root_id, null);
+      assert.equal(member.owner_task_id, null);
+    }
+    // Raw on-disk records agree: each is ONE consistent active+global+unowned write.
+    for (const toolId of toolIds) {
+      const raw = JSON.parse(readFileSync(join(toolsDir(settings), toolId, "index.json"), "utf8"));
+      assert.equal(raw.status, "active");
+      assert.equal(raw.scope, "global");
+      assert.equal(raw.owner_root_id, null);
+      assert.equal(raw.owner_task_id, null);
+    }
+    const rawCollection = JSON.parse(readFileSync(join(settings.stateDir, "collections", `${collection.id}.json`), "utf8"));
+    assert.equal(rawCollection.status, "active");
+    assert.equal(rawCollection.scope, "global");
+    assert.equal(rawCollection.owner_root_id, null);
+    assert.equal(rawCollection.owner_task_id, null);
+    // Re-approving (now active), a missing pin and an unknown id are refused.
+    assert.equal((await app.inject({ method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 1 } })).statusCode, 409);
+    // REST callers must pin the reviewed revision: an omitted expected_revision
+    // is a 400 BEFORE the not-pending 409 / unknown-id 404 lookups.
+    const unpinned = await app.inject({ method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth });
+    assert.equal(unpinned.statusCode, 400);
+    assert.match(unpinned.json().error, /expected_revision/);
+    assert.equal((await app.inject({ method: "POST", url: "/api/collections/col_nope/approve", headers: adminAuth, payload: { expected_revision: 1 } })).statusCode, 404);
+    // Malformed expected_revision is a 400.
+    for (const bad of ["1", 0, -1, 1.5]) {
+      const response = await app.inject({
+        method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth, payload: { expected_revision: bad },
+      });
+      assert.equal(response.statusCode, 400, JSON.stringify(bad));
+    }
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection approve pins expected_revision and pre-flights collisions with zero mutation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const seeded = seedCollection(settings, "webcal", ["list-events", "create_event"]);
+  // An unrelated owner cannot see the pending member, so this active global can
+  // be created now; the collection review must refuse to activate a duplicate.
+  seeded.registry.create(directToolInput("list-events"), { scope: "global", rootId: null, taskId: null, origin: "human" });
+  const { app } = await createApp(settings);
+  try {
+    const wrongRevision = await app.inject({
+      method: "POST", url: `/api/collections/${seeded.collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 99 },
+    });
+    assert.equal(wrongRevision.statusCode, 409);
+    assert.match(wrongRevision.json().error, /revision 1.*reviewed revision 99|re-review/);
+    const clash = await app.inject({
+      method: "POST", url: `/api/collections/${seeded.collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 1 },
+    });
+    assert.equal(clash.statusCode, 409);
+    assert.match(clash.json().error, /already exists/);
+    // Rollback-free pre-flight: neither the collection nor any member moved.
+    assert.equal(new CollectionRegistry(join(settings.stateDir, "collections")).get(seeded.collection.id)?.status, "pending_approval");
+    const freshTools = new ToolRegistry(toolsDir(settings), {});
+    for (const toolId of seeded.toolIds) {
+      const index = freshTools.getIndex(toolId)!;
+      assert.equal(index.status, "pending_approval");
+      assert.equal(index.scope, "global");
+      assert.ok(index.owner_root_id !== null);
+    }
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection approve rejects intra-collection -/_ name collisions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  // Two different conversations, so authoring's own namespace check cannot see
+  // the clash first; the collection pre-flight is the last line of defence.
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const first = registry.create(directToolInput("my-tool"), { scope: "global", rootId: "t_a", taskId: "t_a", origin: "web" });
+  const second = registry.create(directToolInput("my_tool"), { scope: "global", rootId: "t_b", taskId: "t_b", origin: "web" });
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const collection = collections.create(
+    { name: "mixed", description: "d" },
+    { scope: "global", rootId: "t_a", taskId: "t_a", origin: "web" },
+    { toolIds: [first.id, second.id] },
+  );
+  registry.setCollection(first.id, collection.id);
+  registry.setCollection(second.id, collection.id);
+  const { app } = await createApp(settings);
+  try {
+    const clash = await app.inject({
+      method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 1 },
+    });
+    assert.equal(clash.statusCode, 409);
+    assert.match(clash.json().error, /normalization/);
+    const freshTools = new ToolRegistry(toolsDir(settings), {});
+    assert.equal(freshTools.getIndex(first.id)?.status, "pending_approval");
+    assert.equal(freshTools.getIndex(second.id)?.status, "pending_approval");
+    assert.equal(new CollectionRegistry(join(settings.stateDir, "collections")).get(collection.id)?.status, "pending_approval");
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection reject disables pending members but keeps creator ownership", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const { collection } = seedCollection(settings, "webcal", ["list-events", "create_event"]);
+  const { app } = await createApp(settings);
+  try {
+    const rejected = await app.inject({ method: "POST", url: `/api/collections/${collection.id}/reject`, headers: adminAuth });
+    assert.equal(rejected.statusCode, 200, rejected.body);
+    const body = rejected.json();
+    assert.equal(body.collection.status, "disabled");
+    assert.equal(body.collection.scope, "global");
+    assert.equal(body.collection.owner_root_id, COLLECTION_OWNER.rootId);
+    assert.equal(body.collection.owner_task_id, COLLECTION_OWNER.taskId);
+    assert.equal(body.tools.length, 2);
+    for (const index of body.tools) {
+      assert.equal(index.status, "disabled");
+      assert.equal(index.scope, "global");
+      assert.equal(index.owner_root_id, COLLECTION_OWNER.rootId);
+      assert.equal(index.owner_task_id, COLLECTION_OWNER.taskId);
+    }
+    // Rejecting an already-rejected collection is a 409; unknown id -> 404.
+    assert.equal((await app.inject({ method: "POST", url: `/api/collections/${collection.id}/reject`, headers: adminAuth })).statusCode, 409);
+    assert.equal((await app.inject({ method: "POST", url: "/api/collections/col_nope/reject", headers: adminAuth })).statusCode, 404);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection disable/enable toggles every member; enable never bypasses approval", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  // A conversation-scoped collection can be enabled back freely.
+  const local = seedCollection(settings, "local", ["alpha", "beta"], "conversation");
+  // A never-approved global collection stays disabled.
+  const global = seedCollection(settings, "published", ["gamma"]);
+  const { app } = await createApp(settings);
+  try {
+    const disabled = await app.inject({ method: "POST", url: `/api/collections/${local.collection.id}/disable`, headers: adminAuth });
+    assert.equal(disabled.statusCode, 200, disabled.body);
+    assert.equal(disabled.json().collection.status, "disabled");
+    for (const index of disabled.json().tools) assert.equal(index.status, "disabled");
+    assert.equal((await app.inject({ method: "POST", url: `/api/collections/${local.collection.id}/disable`, headers: adminAuth })).statusCode, 409);
+    const enabled = await app.inject({ method: "POST", url: `/api/collections/${local.collection.id}/enable`, headers: adminAuth });
+    assert.equal(enabled.statusCode, 200, enabled.body);
+    assert.equal(enabled.json().collection.status, "active");
+    for (const index of enabled.json().tools) assert.equal(index.status, "active");
+
+    // A global collection that still owns its creator was never approved.
+    assert.equal((await app.inject({ method: "POST", url: `/api/collections/${global.collection.id}/disable`, headers: adminAuth })).statusCode, 200);
+    const bypass = await app.inject({ method: "POST", url: `/api/collections/${global.collection.id}/enable`, headers: adminAuth });
+    assert.equal(bypass.statusCode, 409);
+    assert.match(bypass.json().error, /never approved/);
+    assert.equal(new CollectionRegistry(join(settings.stateDir, "collections")).get(global.collection.id)?.status, "disabled");
+    // Enabling an active collection is a 409; unknown ids -> 404.
+    assert.equal((await app.inject({ method: "POST", url: `/api/collections/${local.collection.id}/enable`, headers: adminAuth })).statusCode, 409);
+    assert.equal((await app.inject({ method: "POST", url: "/api/collections/col_nope/enable", headers: adminAuth })).statusCode, 404);
+    assert.equal((await app.inject({ method: "POST", url: "/api/collections/col_nope/disable", headers: adminAuth })).statusCode, 404);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /api/collections lists/filters; GET /api/collections/:id carries members and binding status", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const seeded = seedCollection(settings, "webcal", ["list-events", "create_event"]);
+  const { app } = await createApp(settings);
+  try {
+    const list = await app.inject({ method: "GET", url: "/api/collections", headers: adminAuth });
+    assert.equal(list.statusCode, 200);
+    assert.equal(list.json().collections.length, 1);
+    assert.equal(list.json().collections[0].id, seeded.collection.id);
+    const filtered = await app.inject({ method: "GET", url: "/api/collections?scope=global&status=pending_approval", headers: adminAuth });
+    assert.deepEqual(filtered.json().collections.map((c: any) => c.id), [seeded.collection.id]);
+    assert.equal((await app.inject({ method: "GET", url: "/api/collections?scope=bogus", headers: adminAuth })).statusCode, 400);
+    assert.equal((await app.inject({ method: "GET", url: "/api/collections?status=bogus", headers: adminAuth })).statusCode, 400);
+
+    const one = await app.inject({ method: "GET", url: `/api/collections/${seeded.collection.id}`, headers: adminAuth });
+    assert.equal(one.statusCode, 200);
+    const body = one.json();
+    assert.equal(body.collection.id, seeded.collection.id);
+    assert.equal(body.tools.length, 2);
+    for (const entry of body.tools) {
+      assert.ok(entry.index && entry.manifest);
+      assert.equal(entry.manifest.id, entry.index.id);
+    }
+    assert.equal(body.binding, null);
+    assert.equal(body.stale, false);
+    assert.deepEqual(body.stale_members, []);
+    assert.equal(body.current_revision, 1);
+    assert.equal((await app.inject({ method: "GET", url: "/api/collections/col_nope", headers: adminAuth })).statusCode, 404);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DELETE /api/collections/:id removes members, sweeps cache copies and GCs both binding kinds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const { collection, toolIds } = seedCollection(settings, "webcal", ["list-events", "create_event"]);
+  const { app } = await createApp(settings);
+  try {
+    // Cache copies under two roots per member (children may hold pinned copies).
+    for (const toolId of toolIds) {
+      for (const root of ["t_child", COLLECTION_OWNER.rootId]) {
+        const copy = join(toolCacheDir(settings), root, toolId, "1");
+        mkdirSync(copy, { recursive: true });
+        writeFileSync(join(copy, "run.sh"), "#!/bin/sh\necho hi\n");
+      }
+    }
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    for (const toolId of toolIds) {
+      const bind = await app.inject({
+        method: "PUT", url: `/api/tools/${toolId}/credentials`, headers: adminAuth, payload: { expected_version: 1, env: { GITHUB_TOKEN: "github_token" } },
+      });
+      assert.equal(bind.statusCode, 200, bind.body);
+    }
+    const collectionBind = await app.inject({
+      method: "PUT", url: `/api/collections/${collection.id}/credentials`, headers: adminAuth, payload: { expected_revision: 1, env: { GITHUB_TOKEN: "github_token" } },
+    });
+    assert.equal(collectionBind.statusCode, 200, collectionBind.body);
+
+    const deleted = await app.inject({ method: "DELETE", url: `/api/collections/${collection.id}`, headers: adminAuth });
+    assert.equal(deleted.statusCode, 204, deleted.body);
+    for (const toolId of toolIds) {
+      assert.ok(!existsSync(join(toolsDir(settings), toolId)), "tool records removed");
+      assert.ok(!existsSync(join(toolCacheDir(settings), COLLECTION_OWNER.rootId, toolId)), "cache copies swept");
+      assert.ok(!existsSync(join(toolCacheDir(settings), "t_child", toolId)), "child cache copies swept");
+    }
+    assert.ok(!existsSync(join(settings.stateDir, "collections", `${collection.id}.json`)), "collection removed");
+    const stored = JSON.parse(readFileSync(join(settings.stateDir, "credential-bindings.json"), "utf8"));
+    for (const toolId of toolIds) assert.equal(stored.bindings[toolId], undefined, "per-tool binding GC'd");
+    assert.equal(stored.collectionBindings[collection.id], undefined, "collection binding GC'd");
+    // The key is no longer referenced: deletable without ?force=1.
+    const list = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+    const record = list.json().credentials.find((c: any) => c.key === "github_token");
+    assert.deepEqual(record.bound_to, []);
+    assert.deepEqual(record.bound_to_collections, []);
+    assert.equal((await app.inject({ method: "DELETE", url: "/api/credentials/github_token", headers: adminAuth })).statusCode, 204);
+    // Both GCs are audited with the collection-delete note.
+    const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    const entries = audit.json().entries.filter((entry: any) => entry.kind === "binding_delete" && entry.note === "collection delete garbage collection");
+    assert.equal(entries.length, toolIds.length + 1);
+    assert.ok(entries.some((entry: any) => entry.tool_id));
+    assert.ok(entries.some((entry: any) => entry.collection_id === collection.id && entry.collection_revision === 1));
+    assert.equal((await app.inject({ method: "DELETE", url: "/api/collections/col_nope", headers: adminAuth })).statusCode, 404);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("every /api/collections route is admin-only: task tokens get 401", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-api-"));
+  const settings = settingsFor(dir);
+  const { collection } = seedCollection(settings, "webcal", ["list-events"]);
+  const { app, tokens } = await createApp(settings);
+  const owner = await conversation(app, tokens);
+  try {
+    const routes: Array<[string, string, unknown?]> = [
+      ["GET", "/api/collections"],
+      ["GET", `/api/collections/${collection.id}`],
+      ["POST", `/api/collections/${collection.id}/approve`, { expected_revision: 1 }],
+      ["POST", `/api/collections/${collection.id}/reject`],
+      ["POST", `/api/collections/${collection.id}/disable`],
+      ["POST", `/api/collections/${collection.id}/enable`],
+      ["DELETE", `/api/collections/${collection.id}`],
+      ["GET", `/api/collections/${collection.id}/credentials`],
+      ["PUT", `/api/collections/${collection.id}/credentials`, { expected_revision: 1, env: { GITHUB_TOKEN: "github_token" } }],
+      ["DELETE", `/api/collections/${collection.id}/credentials`],
+    ];
+    for (const headers of [{}, bearer("bogus"), bearer(owner.token)]) {
+      for (const [method, url, payload] of routes) {
+        const response = await app.inject({ method: method as "GET", url, headers, payload: payload as never });
+        assert.equal(response.statusCode, 401, `${method} ${url} with ${JSON.stringify(headers)}`);
+      }
+    }
+    // Admin works via Bearer and via ?token=.
+    assert.equal((await app.inject({ method: "GET", url: "/api/collections", headers: adminAuth })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: `/api/collections?token=${ADMIN}` })).statusCode, 200);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- End-to-end: one approval + one binding across the whole stack ----------
+
+test("e2e: single collection binding covers every member; a member update fails closed for ONLY that tool until re-bind", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-col-e2e-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const a = await conversation(app, tokens);
+  try {
+    // 1. The agent authors the whole tool set in ONE collection_create call.
+    const created = await call(app, a.token, "collection_create", {
+      name: "webcal",
+      description: "WebCal calendar tools",
+      required_credentials: ["WEBCAL_PASSWORD"],
+      tools: [
+        {
+          name: "list_events",
+          kind: "command",
+          description: "list events",
+          input_schema: { type: "object", properties: {} },
+          command: { argv: ["echo", "list"], files: { "run.sh": "#!/bin/sh\necho list\n" } },
+        },
+        {
+          name: "create_event",
+          kind: "command",
+          description: "create an event",
+          input_schema: { type: "object", properties: {} },
+          command: { argv: ["echo", "create"], files: { "run.sh": "#!/bin/sh\necho create\n" } },
+        },
+      ],
+    });
+    assert.ok(!created.isError, JSON.stringify(created));
+    const collection = created.structuredContent.collection;
+    const [lister, creator] = created.structuredContent.tools;
+    assert.equal(collection.revision, 1);
+    // Members inherit the shared credential request.
+    assert.deepEqual(lister.required_credentials, ["WEBCAL_PASSWORD"]);
+    assert.deepEqual(creator.required_credentials, ["WEBCAL_PASSWORD"]);
+
+    // 2. The human stores the secret ONCE and binds it ONCE to the collection.
+    assert.equal(
+      (await app.inject({ method: "PUT", url: "/api/credentials/webcal_password", headers: adminAuth, payload: { value: "supersecretvalue", kind: "secret" } })).statusCode,
+      200,
+    );
+    const bound = await app.inject({
+      method: "PUT", url: `/api/collections/${collection.id}/credentials`, headers: adminAuth,
+      payload: { expected_revision: 1, env: { WEBCAL_PASSWORD: "webcal_password" } },
+    });
+    assert.equal(bound.statusCode, 200, bound.body);
+    assert.deepEqual(Object.keys(bound.json().binding.members).sort(), [lister.id, creator.id].sort());
+
+    // 3. A spawn in the conversation: BOTH members receive the shared env.
+    const spawn1 = await makeTask(app, "use webcal", a.rootId);
+    const creds1 = workerRequest(spawn1).toolCredentials ?? {};
+    for (const id of [lister.id, creator.id]) {
+      assert.equal(creds1[id]?.env?.WEBCAL_PASSWORD?.value, "supersecretvalue", `missing credentials for ${id}`);
+      assert.equal(creds1[id]?.version, 1);
+    }
+
+    // 4. The agent updates ONE member: revision bumps, only that tool fails closed.
+    const updated = await call(app, a.token, "tool_update", {
+      id: creator.id,
+      description: "create an event (v2)",
+      argv: ["echo", "create2"],
+      files: { "run.sh": "#!/bin/sh\necho create2\n" },
+    });
+    assert.ok(!updated.isError, JSON.stringify(updated));
+    assert.equal(updated.structuredContent.manifest.version, 2);
+    const status = (await app.inject({ method: "GET", url: `/api/collections/${collection.id}/credentials`, headers: adminAuth })).json();
+    assert.equal(status.current_revision, 2);
+    assert.equal(status.stale, true);
+    assert.deepEqual(status.stale_members.map((m: any) => m.tool_id), [creator.id]);
+
+    const spawn2 = await makeTask(app, "use webcal again", a.rootId);
+    const creds2 = workerRequest(spawn2).toolCredentials ?? {};
+    assert.equal(creds2[lister.id]?.env?.WEBCAL_PASSWORD?.value, "supersecretvalue"); // untouched member keeps working
+    assert.equal(creds2[creator.id], undefined); // updated member gets NOTHING
+    assert.ok(
+      spawn2.warnings.some((w: string) => w.includes("credential_binding_stale") && w.includes("create_event")),
+      JSON.stringify(spawn2.warnings),
+    );
+
+    // 5. Re-binding is a fresh human action pinned to the NEW revision.
+    assert.equal(
+      (await app.inject({
+        method: "PUT", url: `/api/collections/${collection.id}/credentials`, headers: adminAuth,
+        payload: { expected_revision: 1, env: { WEBCAL_PASSWORD: "webcal_password" } },
+      })).statusCode,
+      409,
+    );
+    const rebound = await app.inject({
+      method: "PUT", url: `/api/collections/${collection.id}/credentials`, headers: adminAuth,
+      payload: { expected_revision: 2, env: { WEBCAL_PASSWORD: "webcal_password" } },
+    });
+    assert.equal(rebound.statusCode, 200, rebound.body);
+    assert.equal(rebound.json().binding.members[creator.id].version, 2);
+    const spawn3 = await makeTask(app, "use webcal after re-bind", a.rootId);
+    const creds3 = workerRequest(spawn3).toolCredentials ?? {};
+    assert.equal(creds3[lister.id]?.env?.WEBCAL_PASSWORD?.value, "supersecretvalue");
+    assert.equal(creds3[creator.id]?.env?.WEBCAL_PASSWORD?.value, "supersecretvalue");
+    assert.equal(creds3[creator.id]?.version, 2);
+
+    // 6. ONE promotion request + ONE approval globalizes the whole set; the
+    //    stale revision is refused, the reviewed one promotes every member.
+    const requested = await call(app, a.token, "collection_request_promotion", { id: collection.id, reason: "ready for everyone" });
+    assert.ok(!requested.isError, JSON.stringify(requested));
+    assert.equal(
+      (await app.inject({ method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 1 } })).statusCode,
+      409,
+    );
+    const approved = await app.inject({
+      method: "POST", url: `/api/collections/${collection.id}/approve`, headers: adminAuth, payload: { expected_revision: 2 },
+    });
+    assert.equal(approved.statusCode, 200, approved.body);
+    assert.equal(approved.json().collection.scope, "global");
+    assert.equal(approved.json().members.length, 2);
+
+    // 7. An UNRELATED conversation's spawn resolves both globals, still bound.
+    const foreign = await makeTask(app, "foreign conversation uses webcal");
+    const credsForeign = workerRequest(foreign).toolCredentials ?? {};
+    assert.equal(credsForeign[lister.id]?.env?.WEBCAL_PASSWORD?.value, "supersecretvalue");
+    assert.equal(credsForeign[creator.id]?.env?.WEBCAL_PASSWORD?.value, "supersecretvalue");
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

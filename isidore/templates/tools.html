@@ -21,6 +21,12 @@
   .tools { display: grid; gap: .6rem; }
   .tool { border: 1px solid var(--line); padding: .7rem .8rem; }
   .tool.pending { border-left: 3px solid var(--accent); }
+  .collection { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: .8rem .9rem; }
+  .collection > header { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+  .collection-tools { display: grid; gap: .6rem; margin-top: .7rem; }
+  details.member { border: 1px solid var(--line); padding: .4rem .6rem; margin-top: .4rem; }
+  details.member > summary { cursor: pointer; font-size: .82rem; word-break: break-word; }
+  .stale-member { margin-top: .35rem; }
   .tool header { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
   .name { font-weight: 600; }
   .id { color: var(--muted); font-size: .8rem; }
@@ -148,6 +154,7 @@ function resourceHints(manifest) {
 // refresh does not disturb a selection or an open confirm dialog.
 const rollbackChoice = new Map();
 const bindingCache = new Map();
+const collectionBindingCache = new Map();
 let credentialKeys = [];
 let lastSig = null;
 
@@ -165,6 +172,9 @@ function credentialCard(c) {
   const bound = Array.isArray(c.bound_to) && c.bound_to.length
     ? `<p class="bound">bound to ${c.bound_to.map((b) => `${esc(b.tool_name)} (v${esc(b.version)})`).join(", ")}</p>`
     : "";
+  const boundCollections = Array.isArray(c.bound_to_collections) && c.bound_to_collections.length
+    ? `<p class="bound">bound to collection ${c.bound_to_collections.map((b) => `${esc(b.collection_name)} (rev ${esc(b.revision)})`).join(", ")}</p>`
+    : "";
   const value = c.kind === "config" && c.value !== undefined
     ? `<span class="value">= ${esc(c.value)}</span>`
     : `<span class="value">= •••••••• (write-only)</span>`;
@@ -177,7 +187,7 @@ function credentialCard(c) {
       <button class="danger" data-act="cred-delete" data-key="${esc(c.key)}">delete</button>
     </header>
     ${c.description ? `<p class="meta">${esc(c.description)}</p>` : ""}
-    ${bound}
+    ${bound}${boundCollections}
   </article>`;
 }
 
@@ -287,14 +297,149 @@ function bindingSection(entry) {
   </div>`;
 }
 
-function toolCard(entry) {
+/** Member source for the collection audit: files for command/extension, url + headers for mcp. */
+function memberSource(entry) {
+  const m = entry.manifest || {};
+  if (m.kind === "mcp" || m.mcp) {
+    const headers = (m.mcp && m.mcp.headers) || {};
+    const headerLines = Object.keys(headers).length
+      ? Object.keys(headers).map((name) => `<div class="file"><span class="name">${esc(name)}</span><pre>${esc(headers[name])}</pre></div>`).join("")
+      : '<p class="meta">no headers</p>';
+    return `<p class="meta">url <code>${esc(m.mcp ? m.mcp.url : "")}</code></p>${headerLines}`;
+  }
+  const files = (m.command && m.command.files) || m.files || {};
+  const names = Object.keys(files);
+  return names.length
+    ? names.map((name) => `<div class="file"><span class="name">${esc(name)}</span><pre>${esc(files[name])}</pre></div>`).join("")
+    : '<p class="meta">(no files)</p>';
+}
+
+/**
+ * The version-pinned binding form for ONE collection: a single set of shared
+ * env rows plus an inline audit of EVERY member's source + provenance.sha256,
+ * so a human can see all the code receiving the credentials before saving.
+ * Modeled on bindingSection(), but keyed by collection id and pinned to the
+ * collection revision via GET /api/collections/:id/credentials.
+ */
+function collectionBindingSection(collection, members) {
+  const info = collectionBindingCache.get(collection.id) || {};
+  const binding = info.binding || null;
+  const stale = !!info.stale;
+  const staleMembers = Array.isArray(info.stale_members) ? info.stale_members : [];
+  const required = Array.isArray(collection.required_credentials) ? collection.required_credentials : [];
+  if (!required.length && !binding) return "";
+
+  const env = (binding && binding.env) || {};
+  const names = required.slice();
+  for (const name of Object.keys(env)) if (!names.includes(name)) names.push(name);
+  const rows = names.length
+    ? names.map((name) => {
+        const chosen = env[name] || "";
+        // Same orphaned-credential handling as the per-tool form: a force-deleted
+        // credential must surface loudly and never be submitted as a valid choice.
+        const orphaned = chosen !== "" && !credentialKeys.includes(chosen);
+        const options = credentialKeys
+          .map((key) => `<option value="${esc(key)}"${key === chosen ? " selected" : ""}>${esc(key)}</option>`)
+          .join("");
+        const orphanOption = orphaned
+          ? `<option value="" selected disabled>${esc(chosen)} (deleted / missing)</option>`
+          : "";
+        const warning = orphaned
+          ? `<span class="orphan">⚠️ bound credential “${esc(chosen)}” no longer exists — choose a replacement or unbind</span>`
+          : "";
+        return `<div class="env-row"><code>${esc(name)}</code><span class="arrow">→</span>
+          <select data-env-name="${esc(name)}"${orphaned ? ' data-orphaned="true"' : ""}><option value="">(choose credential)</option>${orphanOption}${options}</select>${warning}</div>`;
+      }).join("")
+    : '<p class="hint">This collection declares no <code>required_credentials</code>; a binding can still name an env var.</p>';
+
+  const nameOf = (toolId) => {
+    const entry = members.find((e) => e.index.id === toolId);
+    return entry ? entry.index.name : toolId;
+  };
+  const audit = members.length
+    ? members.map((entry) => {
+        const m = entry.manifest || {};
+        const sha = (m.provenance || {}).sha256 || "";
+        return `<details class="member"><summary>${esc(entry.index.name)} v${esc(entry.index.current_version)} · <span class="sha">${esc(sha.slice(0, 12))}</span></summary>
+          <p class="meta">provenance.sha256 <span class="sha">${esc(sha)}</span></p>
+          ${memberSource(entry)}</details>`;
+      }).join("")
+    : '<p class="hint">No member tools in the current filter to audit.</p>';
+
+  const staleWarning = stale
+    ? `<div class="warnbox">⚠️ collection binding is STALE — review the changes and re-bind before trusting these credentials.
+         ${staleMembers.map((sm) => {
+           const pinned = binding && binding.members ? binding.members[sm.tool_id] : null;
+           const stillMember = members.some((e) => e.index.id === sm.tool_id);
+           const diff = pinned && pinned.version && stillMember
+             ? ` <a href="#diff-${esc(sm.tool_id)}" data-diff="${esc(sm.tool_id)}" data-bound-version="${esc(pinned.version)}">view version diff</a>`
+             : "";
+           return `<div class="stale-member">${esc(nameOf(sm.tool_id))}: ${esc(sm.reason)}${diff}
+             <div class="diff" id="diff-${esc(sm.tool_id)}" hidden></div></div>`;
+         }).join("")}</div>`
+    : "";
+  const boundInfo = binding
+    ? `<p class="meta">bound rev ${esc(binding.revision)}${binding.note ? ` · ${esc(binding.note)}` : ""}</p>`
+    : "";
+
+  return `<div class="binding collection-binding" data-col-binding-section="${esc(collection.id)}">
+    <span class="who">collection credential binding</span>
+    <p class="meta">requested env: ${required.length ? required.map((n) => `<code>${esc(n)}</code>`).join(", ") : "(none declared)"} · pinned to the reviewed revision, never to current_revision</p>
+    <p class="meta">audit every member receiving these credentials:</p>
+    ${audit}
+    ${boundInfo}
+    ${staleWarning}
+    <div class="env-rows" data-col-binding="${esc(collection.id)}" data-expected-revision="${esc(info.current_revision ?? collection.revision)}">${rows}</div>
+    <input data-col-note="${esc(collection.id)}" placeholder="binding note (optional)" value="${binding && binding.note ? esc(binding.note) : ""}">
+    <div class="actions">
+      <button data-act="col-bind" data-id="${esc(collection.id)}">Save Collection Binding</button>
+      ${binding ? `<button class="danger" data-act="col-unbind" data-id="${esc(collection.id)}">unbind</button>` : ""}
+    </div>
+  </div>`;
+}
+
+/** One collection card: header + status, ONE action bar, ONE binding form, then member tool cards. */
+function collectionCard(collection, members) {
+  const memberSummary = members.map((entry) => `${entry.index.name} v${entry.index.current_version}`).join("\n");
+  const buttons = [];
+  if (collection.status === "pending_approval") {
+    buttons.push(`<button data-act="col-approve" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}" data-revision="${esc(collection.revision)}" data-members="${esc(memberSummary)}">Approve Collection</button>`);
+    buttons.push(`<button class="ghost" data-act="col-reject" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">Reject Collection</button>`);
+  }
+  if (collection.status === "active") buttons.push(`<button class="ghost" data-act="col-disable" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">disable</button>`);
+  if (collection.status === "disabled") buttons.push(`<button class="ghost" data-act="col-enable" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">enable</button>`);
+  buttons.push(`<button class="danger" data-act="col-delete" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">delete</button>`);
+  const required = Array.isArray(collection.required_credentials) ? collection.required_credentials : [];
+  return `<section class="collection" data-collection="${esc(collection.id)}">
+    <header>
+      <span class="name">${esc(collection.name)}</span>
+      <span class="id">${esc(collection.id)}</span>
+      <span class="badge">${esc(collection.scope)}</span>
+      <span class="badge">collection</span>
+      <span class="status ${esc(collection.status)}">${esc(collection.status)}</span>
+      <span class="id">rev ${esc(collection.revision)}</span>
+    </header>
+    ${collection.description ? `<p class="desc">${esc(collection.description)}</p>` : ""}
+    ${required.length ? `<p class="meta">shared credentials: ${required.map((n) => `<code>${esc(n)}</code>`).join(", ")}</p>` : ""}
+    ${collection.status === "pending_approval" ? `<p class="reason">promotion reason: ${esc(collection.promotion_reason || "(none given)")}</p>` : ""}
+    <div class="actions">${buttons.join("")}</div>
+    ${collectionBindingSection(collection, members)}
+    <div class="collection-tools">${members.map((entry) => toolCard(entry, { inCollection: true })).join("")}</div>
+  </section>`;
+}
+
+function toolCard(entry, opts) {
+  const inCollection = !!(opts && opts.inCollection);
   const index = entry.index;
   const m = entry.manifest;
   const id = index.id;
   const versions = index.versions || [];
   const chosen = rollbackChoice.has(id) ? rollbackChoice.get(id) : index.current_version;
   const buttons = [];
-  if (index.status === "pending_approval") {
+  // Inside a collection card, promotion is the collection action bar's job:
+  // the individual approve/reject buttons (and the per-tool binding form) are
+  // suppressed so there is exactly ONE approval and ONE shared binding.
+  if (!inCollection && index.status === "pending_approval") {
     buttons.push(`<button data-act="approve" data-id="${esc(id)}" data-name="${esc(index.name)}" data-version="${esc(index.current_version)}">approve</button>`);
     buttons.push(`<button class="ghost" data-act="reject" data-id="${esc(id)}">reject</button>`);
   }
@@ -321,15 +466,37 @@ function toolCard(entry) {
     ${index.status === "pending_approval" ? `<p class="reason">promotion reason: ${esc(index.promotion_reason || "(none given)")}</p>` : ""}
     <p class="meta">${provenance(m)}</p>
     <div class="actions">${buttons.join("")}${rollback}</div>
-    ${bindingSection(entry)}
+    ${inCollection ? "" : bindingSection(entry)}
   </article>`;
 }
 
-function render(tools, credentials) {
+function render(tools, credentials, collections) {
   $("count").textContent = tools.length;
   renderCredentials(credentials);
-  if (!tools.length) { $("tools").innerHTML = '<p class="empty">No tools match.</p>'; return; }
-  $("tools").innerHTML = tools.map(toolCard).join("");
+  // Group member tools under their collection card (one card per collection,
+  // placed before the ungrouped cards). A tool whose collection_id is not in
+  // the fetched list falls back to a plain card, so the page keeps working
+  // when /api/collections returns nothing.
+  const known = new Set(collections.map((c) => c.id));
+  const byCollection = new Map();
+  for (const entry of tools) {
+    const cid = entry.index && entry.index.collection_id;
+    if (!cid || !known.has(cid)) continue;
+    if (!byCollection.has(cid)) byCollection.set(cid, []);
+    byCollection.get(cid).push(entry);
+  }
+  const ungrouped = tools.filter((entry) => {
+    const cid = entry.index && entry.index.collection_id;
+    return !(cid && byCollection.has(cid));
+  });
+  // A collection with members in the filtered list, plus any genuinely EMPTY
+  // collection (no tools at all), is rendered so it can be managed.
+  const cards = collections
+    .filter((collection) => byCollection.has(collection.id) || !(collection.tool_ids || []).length)
+    .map((collection) => collectionCard(collection, byCollection.get(collection.id) || []));
+  cards.push(...ungrouped.map((entry) => toolCard(entry)));
+  if (!cards.length) { $("tools").innerHTML = '<p class="empty">No tools match.</p>'; return; }
+  $("tools").innerHTML = cards.join("");
   document.querySelectorAll("select[data-version]").forEach((sel) => {
     sel.onchange = () => rollbackChoice.set(sel.dataset.version, Number(sel.value));
   });
@@ -369,6 +536,70 @@ function render(tools, credentials) {
         if (!confirm("Remove this credential binding? The tool will run without these env vars.")) return;
         b.disabled = true;
         try { await api("/api/tools/" + encodeURIComponent(id) + "/credentials", {method: "DELETE"}); }
+        catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-approve") {
+        // List EVERY member name + current version and pin the reviewed
+        // revision: if a member was added/updated since this page rendered,
+        // the API refuses with 409.
+        if (!confirm(`Approve collection "${b.dataset.name}"? It becomes ACTIVE and GLOBAL and promotes:\n${b.dataset.members}`)) return;
+        b.disabled = true;
+        try {
+          await api("/api/collections/" + encodeURIComponent(id) + "/approve",
+            {method: "POST", body: JSON.stringify({expected_revision: Number(b.dataset.revision)})});
+        } catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-reject") {
+        if (!confirm(`Reject collection "${b.dataset.name}"? Its members are disabled but keep their creator ownership.`)) return;
+        b.disabled = true;
+        try { await api("/api/collections/" + encodeURIComponent(id) + "/reject", {method: "POST"}); }
+        catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-disable" || act === "col-enable") {
+        const verb = act === "col-disable" ? "disable" : "enable";
+        if (!confirm(`${verb} collection "${b.dataset.name}"?`)) return;
+        b.disabled = true;
+        try { await api("/api/collections/" + encodeURIComponent(id) + "/" + verb, {method: "POST"}); }
+        catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-delete") {
+        if (!confirm(`Delete collection "${b.dataset.name}" AND every member tool? This cannot be undone.`)) return;
+        b.disabled = true;
+        try {
+          await api("/api/collections/" + encodeURIComponent(id), {method: "DELETE"});
+          collectionBindingCache.delete(id);
+        } catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-bind") {
+        const section = document.querySelector(`[data-col-binding-section="${CSS.escape(id)}"]`);
+        const expected = section ? Number(section.querySelector("[data-col-binding]").dataset.expectedRevision) : undefined;
+        const env = {};
+        section.querySelectorAll("[data-env-name]").forEach((sel) => { if (sel.value) env[sel.dataset.envName] = sel.value; });
+        const noteEl = document.querySelector(`[data-col-note="${CSS.escape(id)}"]`);
+        if (!Object.keys(env).length) { alert("Choose at least one credential for an env var."); return; }
+        b.disabled = true;
+        try {
+          const note = noteEl && noteEl.value ? noteEl.value : undefined;
+          await api("/api/collections/" + encodeURIComponent(id) + "/credentials",
+            {method: "PUT", body: JSON.stringify({expected_revision: expected, env, ...(note ? {note} : {})})});
+        } catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
+      if (act === "col-unbind") {
+        if (!confirm("Remove this collection credential binding? Every member will run without these env vars.")) return;
+        b.disabled = true;
+        try { await api("/api/collections/" + encodeURIComponent(id) + "/credentials", {method: "DELETE"}); }
         catch (e) { alert(e.message); }
         refresh(true);
         return;
@@ -457,10 +688,29 @@ async function refresh(force) {
       try { bindingCache.set(t.index.id, await api("/api/tools/" + encodeURIComponent(t.index.id) + "/credentials")); }
       catch { bindingCache.delete(t.index.id); }
     }));
-    const sig = JSON.stringify({tools, credentials});
+    // Collections: tolerate a missing/empty endpoint so the page is unchanged
+    // when the service has no collection registry; only collections with at
+    // least one member in the filtered tool list are rendered — plus any
+    // genuinely EMPTY collection, which is always shown so it can be managed
+    // (approved or deleted) — so only those need their binding status fetched.
+    let collections = [];
+    try { collections = (await api("/api/collections")).collections || []; } catch { collections = []; }
+    const liveCollectionIds = new Set(tools.map((t) => t.index.collection_id).filter(Boolean));
+    for (const id of [...collectionBindingCache.keys()]) if (!liveCollectionIds.has(id)) collectionBindingCache.delete(id);
+    const shownCollections = collections.filter((c) => liveCollectionIds.has(c.id) || !(c.tool_ids || []).length);
+    await Promise.all(shownCollections.map(async (c) => {
+      try { collectionBindingCache.set(c.id, await api("/api/collections/" + encodeURIComponent(c.id) + "/credentials")); }
+      catch { collectionBindingCache.delete(c.id); }
+    }));
+    const sig = JSON.stringify({
+      tools,
+      credentials,
+      collections: shownCollections,
+      collectionBindings: shownCollections.map((c) => collectionBindingCache.get(c.id) ?? null),
+    });
     if (!force && sig === lastSig) return;
     lastSig = sig;
-    render(tools, credentials);
+    render(tools, credentials, collections);
   } catch (e) { $("tools").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 

@@ -7,6 +7,7 @@ import { artifactsDir, generateAdminToken, tasksDir, toolCacheDir, toolsDir, upl
 import { ApprovalStore } from "./approvals.ts";
 import { registerApprovalsApi } from "./approvals-api.ts";
 import { registerApprovalsMcp } from "./approvals-mcp.ts";
+import { CollectionRegistry } from "./collections.ts";
 import { CredentialStore } from "./credentials.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
 import { ModelCapabilities } from "./model-capabilities.ts";
@@ -90,6 +91,9 @@ export async function createApp(
   // the Landlock sandbox rules. Secrets are write-only via /api/credentials;
   // bindings are human-owned and pinned to a reviewed tool version.
   const credentials = new CredentialStore(settings.stateDir);
+  // Tool collections: one human approval + one credential binding per group
+  // of related tools. Service-only 0600 records under <stateDir>/collections.
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
   // Out-of-band approval store (Phase 2): pending decisions live in memory +
   // <stateDir>/approvals.json (0600); every transition lands in the shared
   // append-only audit.jsonl through the credential store's sink.
@@ -136,6 +140,7 @@ export async function createApp(
       webhookUrl: settings.telegramWebhookUrl,
       webhookSecret: settings.telegramWebhookSecret,
       registry,
+      collections,
       approvals,
       uploadsRoot,
       capabilities,
@@ -170,7 +175,7 @@ export async function createApp(
 
   // Tools authoring MCP (Phase 3): stateless streamable-HTTP JSON-RPC, scoped
   // to the caller's conversation via the same resolveAuth as the REST API.
-  registerToolsMcp(app, { registry, tokens, adminToken, toolCacheRoot, credentials });
+  registerToolsMcp(app, { registry, tokens, adminToken, toolCacheRoot, credentials, collections });
 
   // Files MCP: send_file copies a workspace file into the service-only
   // artifact store and attaches a download link to the calling task.
@@ -188,12 +193,12 @@ export async function createApp(
 
   // Human admin surface (Phase 4): /api/tools is ADMIN-ONLY (task tokens get
   // 401). Approval here is the only path that makes a tool active+global.
-  registerToolsApi(app, { registry, tokens, adminToken, toolCacheRoot, credentials });
+  registerToolsApi(app, { registry, tokens, adminToken, toolCacheRoot, credentials, collections });
 
   // Credential/config admin surface (Phase 1): also ADMIN-ONLY. Binding a
   // secret to a tool version is a human review action; the agent MCP has no
   // binding operation at any scope.
-  registerCredentialsApi(app, { credentials, registry, tokens, adminToken });
+  registerCredentialsApi(app, { credentials, registry, tokens, adminToken, collections });
 
   // Out-of-band user approval (Phase 2): task-scoped create + long-poll wait,
   // ADMIN-ONLY approve/deny. The builtin `approvals` MCP is the programmatic
@@ -530,6 +535,27 @@ export async function createApp(
       }
     } catch (error) {
       console.error(`isidore: tool registry cleanup for ${root} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Cascade the conversation's collections and garbage-collect their
+    // credential bindings: a grant to a deleted collection is dead.
+    try {
+      const removedCollections = collections.removeConversation(root);
+      for (const collectionId of removedCollections) {
+        const binding = credentials.getCollectionBinding(collectionId);
+        if (binding) {
+          credentials.deleteCollectionBinding(collectionId);
+          credentials.audit({
+            kind: "binding_delete",
+            actor: "system",
+            collection_id: collectionId,
+            collection_revision: binding.revision,
+            credential_keys: Object.values(binding.env),
+            note: "conversation delete garbage collection",
+          });
+        }
+      }
+    } catch (error) {
+      console.error(`isidore: collection registry cleanup for ${root} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     try {
       rmSync(join(toolCacheRoot, root), { recursive: true, force: true });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CredentialStore } from "../src/credentials.ts";
+import { CollectionRegistry } from "../src/collections.ts";
 import { Runner, buildSandboxArgs, buildWorkerRequest, prepareAgentDir, summariseEvent } from "../src/runner.ts";
 import { TaskStore, createTask } from "../src/store.ts";
 import { TokenRegistry } from "../src/tokens.ts";
@@ -1373,6 +1374,237 @@ test("a worker credential_warning becomes a task warning and an audit entry", as
     );
     await runner.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Part 4: execution-time collection-binding resolution ---
+
+/**
+ * Registry + collection + credential store with TWO pinned conversation
+ * command members under ONE collection binding. The binding is written
+ * directly against the credential store (same stateDir the runner reads) with
+ * each member's current version + source hash, exactly as the review API would.
+ */
+function collectionCredentialSetup(): {
+  dir: string;
+  store: TaskStore;
+  registry: ToolRegistry;
+  collections: CollectionRegistry;
+  credentials: CredentialStore;
+  collectionId: string;
+  manifestA: ReturnType<ToolRegistry["create"]>;
+  manifestB: ReturnType<ToolRegistry["create"]>;
+  runner: Runner;
+} {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  const store = new TaskStore(join(dir, "tasks"));
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const collections = new CollectionRegistry(join(dir, "collections"));
+  const credentials = new CredentialStore(join(dir, "state"));
+  const owner = { scope: "conversation" as const, rootId: "t_conv", taskId: "t_conv-1", origin: "task" };
+  const manifestA = registry.create(
+    {
+      name: "lister",
+      kind: "command",
+      description: "list",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo list"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    },
+    owner,
+  );
+  const manifestB = registry.create(
+    {
+      name: "creator",
+      kind: "command",
+      description: "create",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo create"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    },
+    owner,
+  );
+  const collection = collections.create(
+    { name: "github", description: "github tools", required_credentials: ["GITHUB_TOKEN"] },
+    owner,
+    { toolIds: [manifestA.id, manifestB.id] },
+  );
+  registry.setCollection(manifestA.id, collection.id);
+  registry.setCollection(manifestB.id, collection.id);
+  credentials.put({ key: "gh", value: "gh-secret-value-123", kind: "secret" });
+  credentials.putCollectionBinding({
+    collection_id: collection.id,
+    revision: collection.revision,
+    members: {
+      [manifestA.id]: { version: manifestA.version, source_sha256: manifestA.provenance.sha256 },
+      [manifestB.id]: { version: manifestB.version, source_sha256: manifestB.provenance.sha256 },
+    },
+    env: { GITHUB_TOKEN: "gh" },
+    bound_by: "human",
+    bound_at: "2026-01-01T00:00:00.000000+00:00",
+  });
+  const runner = new Runner({
+    store,
+    workspaceRoot: join(dir, "ws"),
+    workerScript: fakeWorker(dir, "cat > request.json\nenv > env-dump.txt\n"),
+    workerBin: "sh",
+    maxWorkers: 1,
+    timeout: null,
+    model: null,
+    mode: "print",
+    unsafeNoSandbox: true,
+    registry,
+    toolCacheRoot: join(dir, "tool-cache"),
+    credentials,
+  });
+  return { dir, store, registry, collections, credentials, collectionId: collection.id, manifestA, manifestB, runner };
+}
+
+const boundEnv = { GITHUB_TOKEN: { value: "gh-secret-value-123", kind: "secret" as const } };
+
+test("a collection binding ships env to every pinned command member", async () => {
+  const { dir, store, manifestA, manifestB, runner } = collectionCredentialSetup();
+  try {
+    const { task, request } = await runAndRead(runner, store);
+    assert.equal(task.status, "succeeded");
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.deepEqual(shipped[manifestA.id], {
+      version: manifestA.version,
+      source_sha256: manifestA.provenance.sha256,
+      env: boundEnv,
+    });
+    assert.deepEqual(shipped[manifestB.id], {
+      version: manifestB.version,
+      source_sha256: manifestB.provenance.sha256,
+      env: boundEnv,
+    });
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("updating one collection member drops only that member's credentials", async () => {
+  const { dir, store, registry, credentials, collectionId, manifestA, manifestB, runner } = collectionCredentialSetup();
+  try {
+    registry.update(manifestA.id, {
+      name: "lister",
+      kind: "command",
+      description: "list v2",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo list v2"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    });
+    const { task, request } = await runAndRead(runner, store);
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.equal(shipped[manifestA.id], undefined, "updated member is no longer pinned");
+    assert.deepEqual(shipped[manifestB.id], {
+      version: manifestB.version,
+      source_sha256: manifestB.provenance.sha256,
+      env: boundEnv,
+    });
+    assert.ok(
+      task.warnings.some((warning) => warning.includes("credential_binding_stale") && warning.includes("lister")),
+      JSON.stringify(task.warnings),
+    );
+    const drop = credentials
+      .readAudit({ kind: "credential" })
+      .find((entry) => entry.kind === "binding_stale_drop" && entry.tool_id === manifestA.id);
+    assert.ok(drop, "audit records the collection-sourced drop");
+    assert.equal(drop?.collection_id, collectionId);
+    assert.equal(drop?.collection_revision, 1);
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a newly added collection member is not pinned and receives no credentials", async () => {
+  const { dir, store, registry, collections, credentials, collectionId, manifestA, manifestB, runner } = collectionCredentialSetup();
+  try {
+    const added = registry.create(
+      {
+        name: "deleter",
+        kind: "command",
+        description: "delete",
+        input_schema: { type: "object", properties: {} },
+        command: { argv: ["sh", "-c", "echo delete"], files: {} },
+        required_credentials: ["GITHUB_TOKEN"],
+      },
+      { scope: "conversation", rootId: "t_conv", taskId: "t_conv-1", origin: "task" },
+    );
+    // Attach to the same collection and bump the revision, as the authoring
+    // surface would; the reviewed member snapshot is unchanged.
+    registry.setCollection(added.id, collectionId);
+    collections.addMember(collectionId, added.id);
+    const { task, request } = await runAndRead(runner, store);
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.equal(shipped[added.id], undefined, "unpinned member receives no credentials");
+    assert.ok(shipped[manifestA.id] && shipped[manifestB.id], "pinned members keep working");
+    assert.ok(
+      task.warnings.some((warning) => warning.includes("not pinned in the reviewed collection snapshot")),
+      JSON.stringify(task.warnings),
+    );
+    assert.ok(
+      credentials.readAudit({ kind: "credential" }).some((entry) => entry.kind === "binding_stale_drop" && entry.tool_id === added.id),
+    );
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a disabled collection member is never resolved and receives no credentials", async () => {
+  const { dir, store, registry, manifestA, runner } = collectionCredentialSetup();
+  try {
+    registry.setStatus(manifestA.id, "disabled");
+    const { request } = await runAndRead(runner, store);
+    const tools = (request.tools ?? []) as Array<{ manifest: { id: string } }>;
+    assert.ok(!tools.some((tool) => tool.manifest.id === manifestA.id));
+    assert.equal(((request.toolCredentials ?? {}) as Record<string, unknown>)[manifestA.id], undefined);
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a collection binding referencing a deleted credential drops fail-closed", async () => {
+  const { dir, store, credentials, manifestA, manifestB, runner } = collectionCredentialSetup();
+  try {
+    credentials.delete("gh");
+    const { task, request } = await runAndRead(runner, store);
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.equal(shipped[manifestA.id], undefined);
+    assert.equal(shipped[manifestB.id], undefined);
+    assert.ok(task.warnings.some((warning) => warning.includes("missing credential")));
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rolling a collection member back to its pinned version restores credentials", async () => {
+  const { dir, store, registry, manifestA, runner } = collectionCredentialSetup();
+  try {
+    registry.update(manifestA.id, {
+      name: "lister",
+      kind: "command",
+      description: "list v2",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo list v2"], files: {} },
+      required_credentials: ["GITHUB_TOKEN"],
+    });
+    assert.equal(registry.setCurrentVersion(manifestA.id, manifestA.version), true);
+    const { task, request } = await runAndRead(runner, store);
+    assert.deepEqual(((request.toolCredentials ?? {}) as Record<string, unknown>)[manifestA.id], {
+      version: manifestA.version,
+      source_sha256: manifestA.provenance.sha256,
+      env: boundEnv,
+    });
+    assert.ok(!task.warnings.some((warning) => warning.includes("credential_binding_stale")));
+  } finally {
+    await runner.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

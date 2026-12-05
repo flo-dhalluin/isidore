@@ -14,10 +14,13 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import Fastify, { type FastifyInstance } from "fastify";
 import { CredentialStore } from "../src/credentials.ts";
+import { registerMcpProxy } from "../src/mcp-proxy.ts";
 import { Runner } from "../src/runner.ts";
 import { createApp } from "../src/server.ts";
 import { TaskStore, createTask, rootId } from "../src/store.ts";
+import { TokenRegistry } from "../src/tokens.ts";
 import { ToolRegistry } from "../src/tools.ts";
 import type { Settings } from "../src/config.ts";
 
@@ -425,6 +428,169 @@ test("runner rewrites mcp.url to the proxy and never ships the credential to the
 
     await runner.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Part 4: collection-binding resolution in the MCP proxy ---
+
+/**
+ * Minimal app exposing ONLY the MCP proxy with direct registry/credentials
+ * access (the collection credential-binding API is a separate surface), plus
+ * TWO collection-bound mcp members pinned in one binding. Mirrors the runner's
+ * collection setup so both paths exercise the same reviewed snapshot.
+ */
+async function collectionProxySetup(
+  dir: string,
+  upstreamUrl: string,
+): Promise<{
+  app: FastifyInstance;
+  registry: ToolRegistry;
+  credentials: CredentialStore;
+  ownerToken: string;
+  ownerRootId: string;
+  collectionId: string;
+  manifestA: ReturnType<ToolRegistry["create"]>;
+  manifestB: ReturnType<ToolRegistry["create"]>;
+}> {
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const credentials = new CredentialStore(join(dir, "state"));
+  const tokens = new TokenRegistry();
+  const app = Fastify();
+  registerMcpProxy(app, { registry, credentials, tokens, adminToken: ADMIN });
+  await app.ready();
+  const owner = createTask("owner");
+  const ownerToken = tokens.issue(owner);
+  const ownerSpec = { scope: "conversation" as const, rootId: owner.id, taskId: owner.id, origin: "task" };
+  const manifestA = registry.create(
+    {
+      name: "lister-mcp",
+      kind: "mcp",
+      description: "list",
+      mcp: { url: upstreamUrl, headers: { Authorization: "Bearer ${GITHUB_TOKEN}", "X-Static": "keep" } },
+      required_credentials: ["GITHUB_TOKEN"],
+    },
+    ownerSpec,
+  );
+  const manifestB = registry.create(
+    {
+      name: "creator-mcp",
+      kind: "mcp",
+      description: "create",
+      mcp: { url: upstreamUrl, headers: { Authorization: "Bearer ${GITHUB_TOKEN}" } },
+      required_credentials: ["GITHUB_TOKEN"],
+    },
+    ownerSpec,
+  );
+  const collectionId = "col_0123456789ab";
+  registry.setCollection(manifestA.id, collectionId);
+  registry.setCollection(manifestB.id, collectionId);
+  credentials.put({ key: "github_token", value: "gh-secret-value-123", kind: "secret" });
+  credentials.putCollectionBinding({
+    collection_id: collectionId,
+    revision: 1,
+    members: {
+      [manifestA.id]: { version: manifestA.version, source_sha256: manifestA.provenance.sha256 },
+      [manifestB.id]: { version: manifestB.version, source_sha256: manifestB.provenance.sha256 },
+    },
+    env: { GITHUB_TOKEN: "github_token" },
+    bound_by: "human",
+    bound_at: "2026-01-01T00:00:00.000000+00:00",
+  });
+  return { app, registry, credentials, ownerToken, ownerRootId: owner.id, collectionId, manifestA, manifestB };
+}
+
+test("a collection-bound mcp tool is proxied with the bound headers injected upstream", async () => {
+  const upstream = await startUpstream();
+  const dir = mkdtempSync(join(tmpdir(), "isidore-mcp-proxy-"));
+  const { app, ownerToken, manifestA } = await collectionProxySetup(dir, upstream.url);
+  try {
+    const response = await app.inject({
+      method: "POST",
+      url: `/mcp/proxy/${manifestA.id}`,
+      headers: bearer(ownerToken),
+      payload: rpc("tools/list") as never,
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().ok, true);
+    assert.equal(upstream.requests.length, 1);
+    const received = upstream.requests[0];
+    assert.equal(received.headers.authorization, "Bearer gh-secret-value-123", "upstream gets the collection-bound credential");
+    assert.equal(received.headers["x-static"], "keep", "non-credential headers pass through");
+    assert.equal(response.headers.authorization, undefined, "credential header stripped from response");
+    assert.equal(response.body.includes("gh-secret-value-123"), false);
+  } finally {
+    await app.close();
+    await upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a collection member update 404s that member while an untouched member still proxies", async () => {
+  const upstream = await startUpstream();
+  const dir = mkdtempSync(join(tmpdir(), "isidore-mcp-proxy-"));
+  const { app, registry, ownerToken, manifestA, manifestB } = await collectionProxySetup(dir, upstream.url);
+  try {
+    // The agent publishes v2 of one member: its v1 pin no longer matches.
+    registry.update(manifestA.id, {
+      name: "lister-mcp",
+      kind: "mcp",
+      description: "list v2",
+      mcp: { url: upstream.url, headers: { Authorization: "Bearer ${GITHUB_TOKEN}" } },
+      required_credentials: ["GITHUB_TOKEN"],
+    });
+    const stale = await app.inject({
+      method: "POST",
+      url: `/mcp/proxy/${manifestA.id}`,
+      headers: bearer(ownerToken),
+      payload: rpc("tools/list") as never,
+    });
+    assert.equal(stale.statusCode, 404, stale.body);
+    assert.equal(upstream.requests.length, 0, "the updated member never reaches the upstream");
+
+    const ok = await app.inject({
+      method: "POST",
+      url: `/mcp/proxy/${manifestB.id}`,
+      headers: bearer(ownerToken),
+      payload: rpc("tools/list") as never,
+    });
+    assert.equal(ok.statusCode, 200, ok.body);
+    assert.equal(upstream.requests.length, 1);
+    assert.equal(upstream.requests[0].headers.authorization, "Bearer gh-secret-value-123");
+  } finally {
+    await app.close();
+    await upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a newly added collection member 404s through the proxy", async () => {
+  const upstream = await startUpstream();
+  const dir = mkdtempSync(join(tmpdir(), "isidore-mcp-proxy-"));
+  const { app, registry, ownerToken, ownerRootId, collectionId } = await collectionProxySetup(dir, upstream.url);
+  try {
+    const added = registry.create(
+      {
+        name: "deleter-mcp",
+        kind: "mcp",
+        description: "delete",
+        mcp: { url: upstream.url, headers: { Authorization: "Bearer ${GITHUB_TOKEN}" } },
+        required_credentials: ["GITHUB_TOKEN"],
+      },
+      { scope: "conversation", rootId: ownerRootId, taskId: ownerRootId, origin: "task" },
+    );
+    registry.setCollection(added.id, collectionId);
+    const denied = await app.inject({
+      method: "POST",
+      url: `/mcp/proxy/${added.id}`,
+      headers: bearer(ownerToken),
+      payload: rpc("tools/list") as never,
+    });
+    assert.equal(denied.statusCode, 404, denied.body);
+    assert.equal(upstream.requests.length, 0, "an unpinned member never reaches the upstream");
+  } finally {
+    await app.close();
+    await upstream.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
