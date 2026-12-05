@@ -15,8 +15,9 @@
  *  - checks the caller may see the tool (canSee semantics) so one conversation
  *    cannot drive another's bound endpoint — unknown/invisible => 404, with no
  *    existence leak;
- *  - re-applies every fail-closed binding check (§1.2.2): active, pinned
- *    version, source hash, referenced credentials present;
+ *  - re-applies every fail-closed binding check (§1.2.2): a direct per-tool
+ *    binding first, else the parent collection binding's member pin (active,
+ *    pinned version, source hash, referenced credentials present);
  *  - expands the manifest's bound `${ENV}` header templates from the
  *    service-side credential store, injects them upstream, and strips them
  *    (plus the task Authorization) from the response.
@@ -102,15 +103,33 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
     const index = registry.getIndex(toolId);
     if (!index || !canAccess(index, auth)) return notFound(reply);
 
-    const binding = credentials.getBinding(toolId);
-    if (!binding) return notFound(reply);
+    // Direct per-tool binding first (backwards compatible); otherwise fall
+    // back to the tool's parent collection binding (tool-collections plan).
+    // Both yield a reviewed env map plus the exact (version, source_sha256)
+    // pin the human approved.
+    let boundEnv: Record<string, string>;
+    let pinnedVersion: number;
+    let pinnedSha256: string;
+    const direct = credentials.getBinding(toolId);
+    if (direct) {
+      boundEnv = direct.env;
+      pinnedVersion = direct.version;
+      pinnedSha256 = direct.source_sha256;
+    } else {
+      const collection = index.collection_id ? credentials.getCollectionBinding(index.collection_id) : undefined;
+      const pinned = collection?.members[toolId];
+      if (!collection || !pinned) return notFound(reply);
+      boundEnv = collection.env;
+      pinnedVersion = pinned.version;
+      pinnedSha256 = pinned.source_sha256;
+    }
 
     // Fail closed on every mismatch (§1.2.2). A stale/removed binding is
     // treated as "not proxied" — never forward without the reviewed headers.
-    if (index.status !== "active" || binding.version !== index.current_version) return notFound(reply);
-    const manifest = registry.get(toolId, binding.version);
+    if (index.status !== "active" || pinnedVersion !== index.current_version) return notFound(reply);
+    const manifest = registry.get(toolId, pinnedVersion);
     if (!manifest || manifest.kind !== "mcp" || !manifest.mcp) return notFound(reply);
-    if (manifest.provenance.sha256 !== binding.source_sha256) return notFound(reply);
+    if (manifest.provenance.sha256 !== pinnedSha256) return notFound(reply);
 
     // Expand the reviewed `${ENV}` header templates from the credential store.
     // A bound env whose credential is missing aborts the request (fail closed);
@@ -121,7 +140,7 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
       let referencedBound = false;
       let missing = false;
       const value = template.replace(HEADER_TEMPLATE, (match, env: string) => {
-        const key = binding.env[env];
+        const key = boundEnv[env];
         if (!key) return match;
         referencedBound = true;
         const record = credentials.get(key);

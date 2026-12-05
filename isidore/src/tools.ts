@@ -87,6 +87,8 @@ export interface ToolIndex {
   versions: number[];
   /** Agent's stated reason when it requested promotion (Phase 3); cleared on other status changes. */
   promotion_reason?: string;
+  /** Parent tool collection (collections.ts); members share its scope/ownership. */
+  collection_id?: string;
 }
 
 export interface ResolvedTool {
@@ -127,6 +129,7 @@ export interface ToolFilter {
   status?: ToolStatus;
   owner_root_id?: string | null;
   owner_task_id?: string | null;
+  collection_id?: string;
 }
 
 /**
@@ -1021,6 +1024,20 @@ export class ToolRegistry {
     index.owner_root_id = null;
     index.owner_task_id = null;
     delete index.promotion_reason;
+    this.writeIndex(index);
+    return true;
+  }
+
+  /**
+   * Attach a tool to (or detach it from) a collection. Membership is live
+   * index state; the collection record's tool_ids/revision are managed by
+   * CollectionRegistry (the caller keeps both sides in sync).
+   */
+  setCollection(id: string, collectionId: string | null): boolean {
+    const index = this.indexes.get(id);
+    if (!index) return false;
+    if (collectionId === null) delete index.collection_id;
+    else index.collection_id = collectionId;
     this.writeIndex(index);
     return true;
   }

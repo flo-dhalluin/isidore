@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { CredentialBinding, CredentialStore, ToolCredentialValue, ToolCredentials } from "./credentials.ts";
+import type { CredentialStore, ToolCredentialValue, ToolCredentials } from "./credentials.ts";
 import { MAX_APPROVAL_TIMEOUT_S, type ApprovalStore } from "./approvals.ts";
 import { createTask, isDone, rootId, type Task, type TaskStore, utcnow } from "./store.ts";
 import { stageToolCache } from "./tool-cache.ts";
@@ -353,6 +353,22 @@ function kill(proc: ChildProcess): void {
   }
 }
 
+/**
+ * One tool's fail-closed credential grant after resolution. For a direct
+ * per-tool binding this mirrors the stored `CredentialBinding`; for a
+ * collection-sourced grant it carries the MEMBER pin (`version` +
+ * `source_sha256`) plus the collection id/revision for the audit trail, so the
+ * worker's existing re-check and the stale-drop audit keep working unchanged.
+ * `env` maps env name -> credential key (never values).
+ */
+interface ResolvedBinding {
+  version: number;
+  source_sha256: string;
+  env: Record<string, string>;
+  collection_id?: string;
+  collection_revision?: number;
+}
+
 /** Queue, run and cancel isolated worker tasks. */
 export class Runner {
   private readonly store: TaskStore;
@@ -518,38 +534,92 @@ export class Runner {
   }
 
   /**
-   * Validate one tool's human binding fail-closed (§1.2.2). Any mismatch —
-   * moved version, changed source hash, tool no longer active, missing
-   * referenced credential — yields a `{binding, reason}` to be dropped, never
-   * a partial grant. Returns null when the tool has no binding at all.
+   * Validate one tool's human binding fail-closed (§1.2.2). A direct per-tool
+   * binding is checked FIRST (backwards compatible, behavior unchanged).
+   * Otherwise, when the tool belongs to a collection (`index.collection_id`),
+   * the collection binding is used: its reviewed member snapshot is the
+   * runtime invariant, so a newly added or updated member receives NO
+   * credentials until a human re-binds, while untouched members keep working.
+   * The binding's `revision` is deliberately NOT compared against the live
+   * collection revision — that pin is the review-time TOCTOU guard; the
+   * per-member (version, source_sha256) pins are what execution enforces.
+   *
+   * Any mismatch — moved version, changed source hash, tool no longer active,
+   * missing referenced credential — yields a `{binding, reason}` to be dropped,
+   * never a partial grant. Returns null when the tool has no binding at all.
    */
   private resolveBinding(
     manifest: ToolManifest,
-  ): { binding: CredentialBinding; values: Record<string, ToolCredentialValue> } | { binding: CredentialBinding; reason: string } | null {
+  ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string } | null {
     if (!this.credentials) return null;
-    const binding = this.credentials.getBinding(manifest.id);
-    if (!binding) return null;
+    const credentials = this.credentials;
     const index = this.registry?.getIndex(manifest.id);
-    if (!this.registry || !index || index.status !== "active") {
-      return { binding, reason: "tool is not active in the registry" };
+    // 1. Direct per-tool binding first: identical to the pre-collections path.
+    const direct = credentials.getBinding(manifest.id);
+    if (direct) {
+      if (!this.registry || !index || index.status !== "active") {
+        return { binding: direct, reason: "tool is not active in the registry" };
+      }
+      if (direct.version !== manifest.version) {
+        return { binding: direct, reason: `bound to v${direct.version} but resolved v${manifest.version}` };
+      }
+      if (direct.source_sha256 !== manifest.provenance.sha256) {
+        return { binding: direct, reason: "source hash no longer matches the reviewed version" };
+      }
+      return this.buildValues(direct, credentials);
     }
-    if (binding.version !== manifest.version) {
-      return { binding, reason: `bound to v${binding.version} but resolved v${manifest.version}` };
+    // 2. Collection fallback: only for a member of a bound collection.
+    if (!index?.collection_id) return null;
+    const collection = credentials.getCollectionBinding(index.collection_id);
+    if (!collection) return null;
+    const grant: ResolvedBinding = {
+      // Default to the resolved version/hash; replaced by the member pin below.
+      version: manifest.version,
+      source_sha256: manifest.provenance.sha256,
+      env: collection.env,
+      collection_id: collection.collection_id,
+      collection_revision: collection.revision,
+    };
+    if (!this.registry || index.status !== "active") {
+      return { binding: grant, reason: "tool is not active in the registry" };
     }
-    if (binding.source_sha256 !== manifest.provenance.sha256) {
-      return { binding, reason: "source hash no longer matches the reviewed version" };
+    const pinned = collection.members[manifest.id];
+    if (!pinned) {
+      return { binding: grant, reason: "not pinned in the reviewed collection snapshot" };
     }
+    if (pinned.version !== manifest.version) {
+      return { binding: grant, reason: `pinned v${pinned.version} but resolved v${manifest.version}` };
+    }
+    if (pinned.source_sha256 !== manifest.provenance.sha256) {
+      return { binding: grant, reason: "source hash no longer matches the reviewed collection snapshot" };
+    }
+    // Ship the MEMBER pin, not the live manifest, so the worker's re-check
+    // keeps its exact-version invariant.
+    grant.version = pinned.version;
+    grant.source_sha256 = pinned.source_sha256;
+    return this.buildValues(grant, credentials);
+  }
+
+  /** Build the env values for a resolved grant, fail-closed on a missing key. */
+  private buildValues(
+    binding: ResolvedBinding,
+    credentials: CredentialStore,
+  ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string } {
     const values: Record<string, ToolCredentialValue> = {};
     for (const [name, key] of Object.entries(binding.env)) {
-      const record = this.credentials.get(key);
+      const record = credentials.get(key);
       if (!record) return { binding, reason: `references missing credential "${key}"` };
       values[name] = { value: record.value, kind: record.kind };
     }
     return { binding, values };
   }
 
-  /** Loud fail-closed drop: task warning + append-only audit entry. */
-  private dropBinding(binding: CredentialBinding, manifest: ToolManifest, reason: string, warnings: string[]): void {
+  /**
+   * Loud fail-closed drop: task warning + append-only audit entry. A
+   * collection-sourced drop also records the collection id + reviewed revision
+   * (never values), so the audit shows which grant went stale.
+   */
+  private dropBinding(binding: ResolvedBinding, manifest: ToolManifest, reason: string, warnings: string[]): void {
     warnings.push(
       `credential_binding_stale: ${manifest.name} (${manifest.id}) v${manifest.version} — ${reason}; credentials dropped`,
     );
@@ -560,13 +630,16 @@ export class Runner {
       tool_version: manifest.version,
       source_sha256: manifest.provenance.sha256,
       credential_keys: Object.values(binding.env),
+      ...(binding.collection_id ? { collection_id: binding.collection_id } : {}),
+      ...(binding.collection_revision !== undefined ? { collection_revision: binding.collection_revision } : {}),
       note: reason,
     });
   }
 
   /**
-   * Resolve each command tool's human binding fail-closed (§1.2.2) and return
-   * the env map shipped to the worker over stdin, keyed by tool id. MCP
+   * Resolve each command tool's human binding fail-closed (§1.2.2) — a direct
+   * per-tool binding, else the parent collection binding's member pin — and
+   * return the env map shipped to the worker over stdin, keyed by tool id. MCP
    * credentials never travel here — they go via the service-side proxy.
    */
   private resolveToolCredentials(resolved: ResolvedTool[], warnings: string[]): ToolCredentials {

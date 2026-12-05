@@ -13,10 +13,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Settings } from "../src/config.ts";
+import { CollectionRegistry } from "../src/collections.ts";
+import { toolsDir, type Settings } from "../src/config.ts";
 import { CredentialStore, validateCredentialEnvName } from "../src/credentials.ts";
 import { SCRUB_PREFIXES } from "../src/env-scrub.ts";
 import { createApp } from "../src/server.ts";
+import { ToolRegistry } from "../src/tools.ts";
 
 const ADMIN = "test-token";
 const adminAuth = { authorization: `Bearer ${ADMIN}` };
@@ -567,6 +569,282 @@ test("CredentialStore loads and tightens a pre-existing world-readable store", (
       assert.equal(reloaded.get("github_token")?.value, "hunter2hunter2");
       assert.equal(reloaded.summary("github_token")?.value, undefined, "secret masked even after reload");
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Part 3: collection credential bindings ---------------------------------
+
+const COLLECTION_OWNER = { rootId: "t_col_owner", taskId: "t_col_task" };
+
+function directToolInput(name: string) {
+  return {
+    name,
+    kind: "command" as const,
+    description: `test tool ${name}`,
+    input_schema: { type: "object", properties: {} },
+    command: { argv: ["echo", "hi"], files: { "run.sh": "#!/bin/sh\necho hi\n" } },
+  };
+}
+
+/** Seed an active conversation-scoped member tool directly on disk. */
+function makeDirectTool(registry: ToolRegistry, name: string) {
+  return registry.create(directToolInput(name), {
+    scope: "conversation",
+    rootId: COLLECTION_OWNER.rootId,
+    taskId: COLLECTION_OWNER.taskId,
+    origin: "web",
+  });
+}
+
+/** Seed a conversation-scoped collection directly on disk. */
+function makeDirectCollection(collections: CollectionRegistry, name: string, toolIds: string[]) {
+  return collections.create(
+    { name, description: `collection ${name}` },
+    { scope: "conversation", rootId: COLLECTION_OWNER.rootId, taskId: COLLECTION_OWNER.taskId, origin: "web" },
+    { toolIds },
+  );
+}
+
+/** Mint a task token for the seeded owner conversation (MCP tool_update). */
+function ownerToken(tokens: Tokens): string {
+  return tokens.issue({ id: COLLECTION_OWNER.taskId, thread_id: COLLECTION_OWNER.rootId, origin: "web" } as never);
+}
+
+test("PUT /api/collections/:id/credentials snapshots every member; guards revision and env", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const first = makeDirectTool(registry, "list-events");
+  const second = makeDirectTool(registry, "create_event");
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const collection = makeDirectCollection(collections, "webcal", [first.id, second.id]);
+  registry.setCollection(first.id, collection.id);
+  registry.setCollection(second.id, collection.id);
+  const { app } = await createApp(settings);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const url = `/api/collections/${collection.id}/credentials`;
+
+    // Missing/non-integer revision -> 400; a moved collection -> 409.
+    assert.equal((await app.inject({ method: "PUT", url, headers: adminAuth, payload: { env: { GITHUB_TOKEN: "github_token" } } })).statusCode, 400);
+    const wrong = await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 99, env: { GITHUB_TOKEN: "github_token" } } });
+    assert.equal(wrong.statusCode, 409);
+    assert.match(wrong.json().error, /revision 1/);
+    // Invalid env name -> 400 naming the offender.
+    const badName = await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, env: { PATH: "github_token" } } });
+    assert.equal(badName.statusCode, 400);
+    assert.match(badName.json().error, /PATH/);
+    // Unknown credential key -> 400 (store validation).
+    assert.equal((await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, env: { GITHUB_TOKEN: "nope" } } })).statusCode, 400);
+
+    // A valid bind snapshots every member's current version + source sha.
+    const bound = await app.inject({
+      method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, env: { GITHUB_TOKEN: "github_token" }, note: "reviewed" },
+    });
+    assert.equal(bound.statusCode, 200, bound.body);
+    const body = bound.json();
+    assert.equal(body.stale, false);
+    assert.deepEqual(body.stale_members, []);
+    assert.equal(body.current_revision, 1);
+    assert.equal(body.binding.collection_id, collection.id);
+    assert.equal(body.binding.revision, 1);
+    assert.equal(body.binding.note, "reviewed");
+    for (const manifest of [first, second]) {
+      assert.deepEqual(body.binding.members[manifest.id], { version: 1, source_sha256: manifest.provenance.sha256 });
+    }
+    // GET reports the same binding, fresh.
+    const status = await app.inject({ method: "GET", url, headers: adminAuth });
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.json().binding.collection_id, collection.id);
+    assert.equal(status.json().stale, false);
+    // The audit log records the collection grant (keys only).
+    const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    const entry = audit.json().entries.find((e: any) => e.kind === "binding_put" && e.collection_id === collection.id);
+    assert.ok(entry, "binding_put with collection_id audited");
+    assert.equal(entry.collection_revision, 1);
+    assert.deepEqual(entry.credential_keys, ["github_token"]);
+    assert.equal(entry.note, "reviewed");
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("GET /api/collections/:id/credentials flags ONLY a member updated since review", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const first = makeDirectTool(registry, "list-events");
+  const second = makeDirectTool(registry, "create_event");
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const collection = makeDirectCollection(collections, "webcal", [first.id, second.id]);
+  registry.setCollection(first.id, collection.id);
+  registry.setCollection(second.id, collection.id);
+  const { app, tokens } = await createApp(settings);
+  const token = ownerToken(tokens);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const url = `/api/collections/${collection.id}/credentials`;
+    assert.equal(
+      (await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, env: { GITHUB_TOKEN: "github_token" } } })).statusCode,
+      200,
+    );
+
+    // The agent publishes a new version of ONE member through the authoring MCP.
+    const updated = await call(app, token, "tool_update", { id: first.id, ...createArgs("list-events", { argv: ["echo", "v2"] }) });
+    assert.ok(!updated.isError, JSON.stringify(updated));
+
+    const status = await app.inject({ method: "GET", url, headers: adminAuth });
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.json().stale, true);
+    assert.deepEqual(status.json().stale_members.map((m: any) => m.tool_id), [first.id]);
+    assert.match(status.json().stale_members[0].reason, /updated to v2 since review \(pinned v1\)/);
+    // The other pinned member is untouched.
+    assert.ok(!status.json().stale_members.some((m: any) => m.tool_id === second.id));
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("GET /api/collections/:id/credentials flags a member added after the reviewed revision", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const first = makeDirectTool(registry, "list-events");
+  const added = makeDirectTool(registry, "create_event");
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  // The human reviewed and bound only the first member (revision 1).
+  const collection = makeDirectCollection(collections, "webcal", [first.id]);
+  registry.setCollection(first.id, collection.id);
+  const store = new CredentialStore(settings.stateDir);
+  store.put({ key: "github_token", value: "hunter2hunter2", kind: "secret" });
+  store.putCollectionBinding({
+    collection_id: collection.id,
+    revision: 1,
+    members: { [first.id]: { version: 1, source_sha256: first.provenance.sha256 } },
+    env: { GITHUB_TOKEN: "github_token" },
+    bound_by: "human",
+    bound_at: "2025-01-01T00:00:00Z",
+  });
+  // The agent adds a second member: revision 2, unpinned.
+  collections.addMember(collection.id, added.id);
+  registry.setCollection(added.id, collection.id);
+
+  const { app } = await createApp(settings);
+  try {
+    const status = await app.inject({ method: "GET", url: `/api/collections/${collection.id}/credentials`, headers: adminAuth });
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.json().stale, true);
+    assert.equal(status.json().current_revision, 2);
+    assert.deepEqual(status.json().stale_members.map((m: any) => m.tool_id), [added.id]);
+    assert.match(status.json().stale_members[0].reason, /not pinned/);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("DELETE /api/credentials/:key is blocked by a collection binding unless forced; audits collection events", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const first = makeDirectTool(registry, "list-events");
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const collection = makeDirectCollection(collections, "webcal", [first.id]);
+  registry.setCollection(first.id, collection.id);
+  const { app } = await createApp(settings);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const url = `/api/collections/${collection.id}/credentials`;
+    assert.equal(
+      (await app.inject({ method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, env: { GITHUB_TOKEN: "github_token" } } })).statusCode,
+      200,
+    );
+
+    // Both listings surface the collection grant.
+    const list = await app.inject({ method: "GET", url: "/api/credentials", headers: adminAuth });
+    const record = list.json().credentials.find((c: any) => c.key === "github_token");
+    assert.deepEqual(record.bound_to, []);
+    assert.deepEqual(record.bound_to_collections, [{ collection_id: collection.id, collection_name: "webcal", revision: 1 }]);
+    const single = await app.inject({ method: "GET", url: "/api/credentials/github_token", headers: adminAuth });
+    assert.deepEqual(single.json().credential.bound_to_collections, [{ collection_id: collection.id, collection_name: "webcal", revision: 1 }]);
+
+    // Blocked without force; bound_to names the collection.
+    const blocked = await app.inject({ method: "DELETE", url: "/api/credentials/github_token", headers: adminAuth });
+    assert.equal(blocked.statusCode, 409);
+    assert.match(blocked.json().error, /referenced by 1 binding\(s\)/);
+    assert.deepEqual(blocked.json().bound_to, [collection.id]);
+    // Forced delete orphans (keeps) the collection binding.
+    assert.equal((await app.inject({ method: "DELETE", url: "/api/credentials/github_token?force=1", headers: adminAuth })).statusCode, 204);
+    const stillBound = await app.inject({ method: "GET", url, headers: adminAuth });
+    assert.equal(stillBound.json().binding.env.GITHUB_TOKEN, "github_token");
+
+    // Unbind audits a binding_delete carrying the collection id + revision.
+    assert.equal((await app.inject({ method: "DELETE", url, headers: adminAuth })).statusCode, 204);
+    const audit = await app.inject({ method: "GET", url: "/api/audit?kind=credential", headers: adminAuth });
+    const puts = audit.json().entries.filter((e: any) => e.kind === "binding_put" && e.collection_id === collection.id);
+    const deletes = audit.json().entries.filter((e: any) => e.kind === "binding_delete" && e.collection_id === collection.id);
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].collection_revision, 1);
+    assert.deepEqual(puts[0].credential_keys, ["github_token"]);
+    assert.equal(deletes.length, 1);
+    assert.equal(deletes[0].collection_revision, 1);
+    assert.deepEqual(deletes[0].credential_keys, ["github_token"]);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("PUT /api/collections/:id/credentials refuses a member whose index left the collection", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const first = makeDirectTool(registry, "list-events");
+  const second = makeDirectTool(registry, "create_event");
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const collection = makeDirectCollection(collections, "webcal", [first.id, second.id]);
+  // Membership desync: the collection lists BOTH ids, but only the first
+  // tool's index points back at the collection. The second's index.collection_id
+  // stays unset, so it must not be pinned into a binding.
+  registry.setCollection(first.id, collection.id);
+  const { app } = await createApp(settings);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/github_token", headers: adminAuth, payload: { value: "hunter2hunter2", kind: "secret" } });
+    const url = `/api/collections/${collection.id}/credentials`;
+    const bound = await app.inject({
+      method: "PUT", url, headers: adminAuth, payload: { expected_revision: 1, env: { GITHUB_TOKEN: "github_token" } },
+    });
+    assert.equal(bound.statusCode, 409);
+    assert.match(bound.json().error, /not a member/);
+  } finally {
+    await closeApp(app, dir);
+  }
+});
+
+test("putCollectionBinding persists only known fields", () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  try {
+    const stateDir = join(dir, "state");
+    const store = new CredentialStore(stateDir);
+    store.put({ key: "webcal_password", value: "supersecretvalue", kind: "secret" });
+    const validBinding = {
+      collection_id: "col_abc",
+      revision: 1,
+      members: { tl_a: { version: 1, source_sha256: "a".repeat(64), evil: "x" } },
+      env: { WEBCAL_PASSWORD: "webcal_password" },
+      bound_by: "human" as const,
+      bound_at: "2026-01-01T00:00:00.000Z",
+    };
+    const stored = store.putCollectionBinding({ ...validBinding, evil: "x" } as any);
+    assert.equal((stored as any).evil, undefined, "no extra top-level field on the returned binding");
+    assert.deepEqual(Object.keys(stored.members.tl_a).sort(), ["source_sha256", "version"]);
+    assert.deepEqual(stored.members.tl_a, { version: 1, source_sha256: "a".repeat(64) });
+    // Nothing extra reaches disk either.
+    const reloaded = new CredentialStore(stateDir);
+    const reloadedBinding = reloaded.getCollectionBinding("col_abc")!;
+    assert.equal((reloadedBinding as any).evil, undefined, "no extra top-level field persisted to disk");
+    assert.deepEqual(Object.keys(reloadedBinding.members.tl_a).sort(), ["source_sha256", "version"]);
+    assert.deepEqual(reloadedBinding.members.tl_a, { version: 1, source_sha256: "a".repeat(64) });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

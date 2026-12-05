@@ -10,6 +10,9 @@ export const MAX_EVENT_TEXT = 4_000;
 /** Maximum non-removed tools owned by one conversation (task tools count too). */
 export const MAX_TOOLS_PER_CONVERSATION = 32;
 
+/** Maximum non-removed tool collections owned by one conversation. */
+export const MAX_COLLECTIONS_PER_CONVERSATION = 16;
+
 /** Maximum serialized manifest.json size in bytes, per version. */
 export const MAX_MANIFEST_BYTES = 16_000;
 

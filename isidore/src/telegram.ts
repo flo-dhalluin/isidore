@@ -11,7 +11,8 @@ import type { Runner } from "./runner.ts";
 
 import { readTemplateAsset } from "./templates.ts";
 import { isDone, newId, rootId, type Task, type TaskStore } from "./store.ts";
-import { approvePromotion } from "./tools-api.ts";
+import { approveCollectionPromotion, approvePromotion } from "./tools-api.ts";
+import type { CollectionRegistry, ToolCollection } from "./collections.ts";
 import type { ToolRegistry } from "./tools.ts";
 import { UploadError, adoptUploads, removeStagedUpload, stageUpload } from "./uploads.ts";
 
@@ -197,6 +198,8 @@ export interface TelegramOptions {
   webhookSecret?: string | null;
   /** Tool registry for /tools and /approve (Phase 4); unset disables them. */
   registry?: ToolRegistry;
+  /** Collection registry for grouped /tools lines and /approve col_…; optional. */
+  collections?: CollectionRegistry;
   /** Out-of-band approval store (Phase 3); unset disables /allow, /deny and buttons. */
   approvals?: ApprovalStore;
   /** Service-only upload store root; enables photo/image-document handling. */
@@ -261,6 +264,7 @@ export class TelegramBot {
   private readonly store: TaskStore;
   private readonly allowedChats: Set<string>;
   private readonly registry: ToolRegistry | null;
+  private readonly collections: CollectionRegistry | null;
   private readonly approvals: ApprovalStore | null;
   private readonly uploadsRoot: string | null;
   private readonly capabilities: ModelCapabilities | null;
@@ -288,6 +292,7 @@ export class TelegramBot {
     this.store = store;
     this.allowedChats = allowedChats;
     this.registry = options.registry ?? null;
+    this.collections = options.collections ?? null;
     this.approvals = options.approvals ?? null;
     this.uploadsRoot = options.uploadsRoot ?? null;
     this.capabilities = options.capabilities ?? null;
@@ -850,28 +855,47 @@ export class TelegramBot {
       const manifest = this.registry!.get(id);
       return `${id}  ${name}  ${manifest?.kind ?? "?"} v${manifest?.version ?? "?"}${extra}`;
     };
-    const pending = this.registry.list({ status: "pending_approval" });
-    const globals = this.registry.list({ scope: "global", status: "active" });
+    // With a collection registry configured, member tools collapse under ONE
+    // line per collection (the whole group is approved and bound together);
+    // without one the listing is byte-for-byte what it always was.
+    const collectionLine = (collection: ToolCollection, extra: string): string => {
+      const names = collection.tool_ids.map((toolId) => this.registry!.getIndex(toolId)?.name ?? toolId);
+      const noun = names.length === 1 ? "tool" : "tools";
+      return `${collection.id}  ${collection.name}  rev ${collection.revision} (${names.length} ${noun}: ${names.join(", ")})${extra}`;
+    };
+    const pendingCollections = this.collections ? this.collections.list({ status: "pending_approval" }) : [];
+    const pendingCollectionIds = new Set(pendingCollections.map((collection) => collection.id));
+    const pending = this.registry
+      .list({ status: "pending_approval" })
+      .filter((index) => !(index.collection_id && pendingCollectionIds.has(index.collection_id)));
+    const globalCollections = this.collections ? this.collections.list({ scope: "global", status: "active" }) : [];
+    const globalCollectionIds = new Set(globalCollections.map((collection) => collection.id));
+    const globals = this.registry
+      .list({ scope: "global", status: "active" })
+      .filter((index) => !(index.collection_id && globalCollectionIds.has(index.collection_id)));
+    const pendingLines = [
+      ...pendingCollections.map((collection) => collectionLine(collection, `\n  reason: ${collection.promotion_reason ?? "(none)"}`)),
+      ...pending.map((index) => line(index.id, index.name, `\n  reason: ${index.promotion_reason ?? "(none)"}`)),
+    ];
+    const globalLines = [
+      ...globalCollections.map((collection) => collectionLine(collection, "")),
+      ...globals.map((index) => line(index.id, index.name, "")),
+    ];
     const parts: string[] = [];
-    parts.push(
-      pending.length
-        ? `Pending approval:\n${pending.map((index) => line(index.id, index.name, `\n  reason: ${index.promotion_reason ?? "(none)"}`)).join("\n")}`
-        : "No tools pending approval.",
-    );
-    parts.push(
-      globals.length
-        ? `Active global tools:\n${globals.map((index) => line(index.id, index.name, "")).join("\n")}`
-        : "No active global tools.",
-    );
-    parts.push("Approve with /approve <id> <version> (or the /tools web page).");
+    parts.push(pendingLines.length ? `Pending approval:\n${pendingLines.join("\n")}` : "No tools pending approval.");
+    parts.push(globalLines.length ? `Active global tools:\n${globalLines.join("\n")}` : "No active global tools.");
+    parts.push("Approve with /approve <id> <version> (collections: /approve <col-id> [revision]) or the /tools web page.");
     await this.send(chatId, parts.join("\n\n"));
   }
 
   /**
-   * /approve <id> [version]: the same human-gated promotion path as
+   * /approve <id> [version|revision]: the same human-gated promotion path as
    * POST /api/tools/:id/approve. The version is PINNED (supplied, else the
    * version observed here) so a concurrent tool_update cannot slip an
    * unreviewed version through between the announcement and the promotion.
+   * An id starting with "col_" routes to the collection path, pinning the
+   * collection revision the same way so a concurrent member add/update cannot
+   * promote an unreviewed tool set.
    */
   private async approve(chatId: string, rest: string): Promise<void> {
     if (!this.registry) {
@@ -880,7 +904,47 @@ export class TelegramBot {
     }
     const [id, rawVersion] = rest.split(/\s+/).filter(Boolean);
     if (!id) {
-      await this.send(chatId, "Usage: /approve <tool-id> [version]");
+      await this.send(chatId, "Usage: /approve <tool-id> [version] or /approve <col-id> [revision]");
+      return;
+    }
+    if (id.startsWith("col_")) {
+      const collections = this.collections;
+      if (!collections) {
+        await this.send(chatId, "Collection registry is not configured.");
+        return;
+      }
+      let suppliedRevision: number | undefined;
+      if (rawVersion !== undefined) {
+        if (!/^\d+$/.test(rawVersion) || Number.parseInt(rawVersion, 10) < 1) {
+          await this.send(chatId, "Revision must be a positive integer, e.g. /approve <col-id> 2");
+          return;
+        }
+        suppliedRevision = Number.parseInt(rawVersion, 10);
+      }
+      // Echo name + revision BEFORE applying, and capture the revision as a
+      // NUMBER first: CollectionRegistry.get returns the live mutable record,
+      // so a concurrent member add/update during the await would otherwise
+      // move the pin out from under the human's review (mirrors the tool path
+      // below).
+      const pendingCollection = collections.get(id);
+      const pendingRevision = pendingCollection?.revision;
+      if (pendingCollection) {
+        const noun = pendingCollection.tool_ids.length === 1 ? "tool" : "tools";
+        await this.send(
+          chatId,
+          `Approving collection ${pendingCollection.name} rev ${pendingCollection.revision} (${id}, ${pendingCollection.tool_ids.length} ${noun})…`,
+        );
+      }
+      const outcome = approveCollectionPromotion(this.registry, collections, id, suppliedRevision ?? pendingRevision);
+      if (!outcome.ok) {
+        await this.send(chatId, `Not approved: ${outcome.error}`);
+        return;
+      }
+      const members = outcome.members.map((member) => member.name).join(", ");
+      await this.send(
+        chatId,
+        `Approved collection ${outcome.collection.name} (${id}): ${members} now active and global for new tasks.`,
+      );
       return;
     }
     let suppliedVersion: number | undefined;
@@ -1145,7 +1209,7 @@ export class TelegramBot {
       "/status <id>    task details and output",
       "/cancel <id>    cancel a task",
       "/tools          pending tool promotions + active global tools",
-      "/approve <id> [version]   approve a pending tool promotion (global scope)",
+      "/approve <id> [version|revision]   approve a pending tool or collection promotion (global scope)",
       "/allow <id>     approve a pending tool action",
       "/deny <id> [reason]   deny a pending tool action",
       "/help           this message",

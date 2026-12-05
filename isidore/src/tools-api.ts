@@ -38,10 +38,12 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { deny, resolveAuth } from "./auth.ts";
+import type { CollectionRegistry, ToolCollection } from "./collections.ts";
+import { collectionBindingStatus } from "./credentials-api.ts";
 import type { CredentialStore } from "./credentials.ts";
 import { removeToolCacheCopies, stageToolCache } from "./tool-cache.ts";
 import type { TokenRegistry } from "./tokens.ts";
-import { withLiveState, type ResolvedTool, type ToolIndex, type ToolInput, type ToolKind, type ToolManifest, type ToolRegistry, type ToolScope, type ToolStatus } from "./tools.ts";
+import { mcpNamespaceKey, withLiveState, type ResolvedTool, type ToolIndex, type ToolInput, type ToolKind, type ToolManifest, type ToolRegistry, type ToolScope, type ToolStatus } from "./tools.ts";
 
 export interface ToolsApiOptions {
   registry: ToolRegistry;
@@ -54,6 +56,11 @@ export interface ToolsApiOptions {
    * garbage-collects the removed tool's orphaned binding (tool-plan §1.2.2).
    */
   credentials?: CredentialStore;
+  /**
+   * Optional collection registry: when present, the /api/collections routes
+   * (single approval / bulk lifecycle) are registered.
+   */
+  collections?: CollectionRegistry;
 }
 
 const SCOPES: ReadonlySet<string> = new Set(["task", "conversation", "global"]);
@@ -61,6 +68,10 @@ const STATUSES: ReadonlySet<string> = new Set(["active", "disabled", "pending_ap
 
 export type ApproveOutcome =
   | { ok: true; index: ToolIndex; manifest: ToolManifest | null }
+  | { ok: false; status: number; error: string };
+
+export type ApproveCollectionOutcome =
+  | { ok: true; collection: ToolCollection; members: ToolIndex[] }
   | { ok: false; status: number; error: string };
 
 /**
@@ -97,6 +108,78 @@ export function approvePromotion(registry: ToolRegistry, id: string, expectedVer
   const updated = registry.getIndex(id)!;
   const manifest = registry.get(id);
   return { ok: true, index: updated, manifest: manifest ? withLiveState(manifest, updated) : null };
+}
+
+/**
+ * The single human-gated promotion path for a WHOLE collection, shared by the
+ * admin API and Telegram. Every member and the collection itself must be
+ * pending_approval and pass the same collision checks a single tool would; all
+ * checks run BEFORE any record is mutated, so a failure leaves every member
+ * and the collection exactly as they were (rollback-free pre-flight).
+ *
+ * expectedRevision pins human review: if a member was added/removed/updated
+ * since the review (collection.revision moved), approval is refused with 409.
+ */
+export function approveCollectionPromotion(
+  registry: ToolRegistry,
+  collections: CollectionRegistry,
+  id: string,
+  expectedRevision?: number,
+): ApproveCollectionOutcome {
+  const collection = collections.get(id);
+  if (!collection) return { ok: false, status: 404, error: `unknown collection: ${id}` };
+  if (collection.status !== "pending_approval") {
+    return { ok: false, status: 409, error: `collection ${id} is ${collection.status}, not pending_approval` };
+  }
+  if (expectedRevision !== undefined && expectedRevision !== collection.revision) {
+    return {
+      ok: false,
+      status: 409,
+      error: `collection ${id} is now at revision ${collection.revision}, not the reviewed revision ${expectedRevision}; re-review before approving`,
+    };
+  }
+  // PRE-FLIGHT every member before mutating ANY record: a failure below must
+  // leave the whole collection pending (rollback-free rejection).
+  const members: ToolIndex[] = [];
+  const normalizedNames = new Map<string, string>();
+  for (const toolId of collection.tool_ids) {
+    const index = registry.getIndex(toolId);
+    if (!index) return { ok: false, status: 409, error: `collection member tool ${toolId} no longer exists` };
+    if (index.collection_id !== id) {
+      return { ok: false, status: 409, error: `tool ${toolId} is not a member of collection ${id}` };
+    }
+    if (index.status !== "pending_approval") {
+      return { ok: false, status: 409, error: `member tool ${toolId} is ${index.status}, not pending_approval` };
+    }
+    try {
+      // Assert against ACTIVE globals + builtins (exact and MCP-namespace).
+      registry.assertGlobalNameAvailable(index.name, toolId);
+    } catch (error) {
+      return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error) };
+    }
+    // assertGlobalNameAvailable skips pending members, so intra-collection
+    // `-`/`_` collisions must be checked here or activation would introduce a
+    // namespace clash that only surfaces at spawn time.
+    const normalized = mcpNamespaceKey(index.name);
+    const clash = normalizedNames.get(normalized);
+    if (clash !== undefined) {
+      return {
+        ok: false,
+        status: 409,
+        error: `tool name "${index.name}" collides with collection member "${clash}" after MCP namespace normalization (- and _ are equivalent)`,
+      };
+    }
+    normalizedNames.set(normalized, index.name);
+    members.push(index);
+  }
+  // All checks passed: promote every member then the collection.
+  for (const index of members) registry.approve(index.id);
+  collections.approve(id);
+  return {
+    ok: true,
+    collection: collections.get(id)!,
+    members: collection.tool_ids.map((toolId) => registry.getIndex(toolId)!),
+  };
 }
 
 /** Admin gate: task tokens and missing/invalid tokens alike get 401. */
@@ -353,4 +436,160 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
     removeToolCacheCopies(toolCacheRoot, id);
     return reply.code(204).send();
   });
+
+  // Collection lifecycle + single approval / bulk operations. Registered only
+  // when the app wired a CollectionRegistry; every route stays admin-only.
+  if (opts.collections) {
+    const collections = opts.collections;
+    const memberIndexes = (toolIds: string[]): ToolIndex[] =>
+      toolIds.map((toolId) => registry.getIndex(toolId)).filter((index): index is ToolIndex => index !== undefined);
+
+    app.get("/api/collections", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const query = request.query as { scope?: string; status?: string };
+      if (query.scope !== undefined && !SCOPES.has(query.scope)) {
+        return reply.code(400).send({ error: "scope must be task, conversation or global" });
+      }
+      if (query.status !== undefined && !STATUSES.has(query.status)) {
+        return reply.code(400).send({ error: "status must be active, disabled or pending_approval" });
+      }
+      const filter: { scope?: ToolScope; status?: ToolStatus } = {};
+      if (query.scope !== undefined) filter.scope = query.scope as ToolScope;
+      if (query.status !== undefined) filter.status = query.status as ToolStatus;
+      return { collections: collections.list(filter) };
+    });
+
+    app.get("/api/collections/:id", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      const tools = collection.tool_ids.flatMap((toolId) => {
+        const index = registry.getIndex(toolId);
+        if (!index) return [];
+        const manifest = registry.get(toolId);
+        return [{ index, manifest: manifest ? withLiveState(manifest, index) : null }];
+      });
+      const credentials = opts.credentials;
+      const binding = credentials?.getCollectionBinding(id) ?? null;
+      const status = credentials
+        ? collectionBindingStatus(credentials, registry, collection, binding)
+        : { binding: null, stale: false, stale_members: [], current_revision: collection.revision };
+      return { collection, tools, ...status };
+    });
+
+    app.post("/api/collections/:id/approve", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      // REST callers MUST pin the reviewed revision, unlike the per-tool
+      // expected_version: an omitted expected_revision is refused so a
+      // scripted approval cannot opt out of the review-time TOCTOU guard.
+      // (Telegram calls approveCollectionPromotion directly and always pins.)
+      const body = (request.body ?? {}) as { expected_revision?: unknown };
+      const raw = body.expected_revision;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+        return reply.code(400).send({ error: "expected_revision must be present and a positive integer" });
+      }
+      const outcome = approveCollectionPromotion(registry, collections, (request.params as { id: string }).id, raw);
+      if (!outcome.ok) return reply.code(outcome.status).send({ error: outcome.error });
+      return { collection: outcome.collection, members: outcome.members };
+    });
+
+    app.post("/api/collections/:id/reject", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      if (collection.status !== "pending_approval") {
+        return reply.code(409).send({ error: `collection ${id} is ${collection.status}, not pending_approval` });
+      }
+      // Keep scope + creator ownership: the creator can revise and re-submit;
+      // a rejected collection never becomes global on its own.
+      collections.setStatus(id, "disabled");
+      for (const toolId of collection.tool_ids) {
+        if (registry.getIndex(toolId)?.status === "pending_approval") registry.setStatus(toolId, "disabled");
+      }
+      return { collection: collections.get(id), tools: memberIndexes(collection.tool_ids) };
+    });
+
+    app.post("/api/collections/:id/disable", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      if (collection.status === "disabled") return reply.code(409).send({ error: `collection ${id} is already disabled` });
+      collections.setStatus(id, "disabled");
+      for (const toolId of collection.tool_ids) registry.setStatus(toolId, "disabled");
+      return { collection: collections.get(id), tools: memberIndexes(collection.tool_ids) };
+    });
+
+    app.post("/api/collections/:id/enable", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      if (collection.status !== "disabled") {
+        return reply.code(409).send({ error: `collection ${id} is ${collection.status}, not disabled` });
+      }
+      // Approval gate (mirrors the per-tool enable route): an approved global
+      // is unowned, so a global collection/member that still has an owner was
+      // never human-approved — enabling it would bypass approval.
+      if (collection.scope === "global" && (collection.owner_root_id !== null || collection.owner_task_id !== null)) {
+        return reply.code(409).send({
+          error: `collection ${id} is a global collection that was never approved; request promotion again and use approve`,
+        });
+      }
+      for (const toolId of collection.tool_ids) {
+        const index = registry.getIndex(toolId);
+        if (index && index.scope === "global" && (index.owner_root_id !== null || index.owner_task_id !== null)) {
+          return reply.code(409).send({
+            error: `tool ${toolId} is a global tool that was never approved; request promotion again and use approve`,
+          });
+        }
+      }
+      collections.setStatus(id, "active");
+      for (const toolId of collection.tool_ids) registry.setStatus(toolId, "active");
+      return { collection: collections.get(id), tools: memberIndexes(collection.tool_ids) };
+    });
+
+    app.delete("/api/collections/:id", async (request, reply) => {
+      if (!adminOnly(request, reply, opts)) return;
+      const id = (request.params as { id: string }).id;
+      const collection = collections.get(id);
+      if (!collection) return reply.code(404).send({ error: `unknown collection: ${id}` });
+      // Remove every member tool, sweep its cache copies and garbage-collect
+      // its per-tool binding exactly like DELETE /api/tools/:id.
+      for (const toolId of collection.tool_ids) {
+        registry.remove(toolId);
+        const binding = opts.credentials?.getBinding(toolId);
+        if (binding && opts.credentials) {
+          opts.credentials.deleteBinding(toolId);
+          opts.credentials.audit({
+            kind: "binding_delete",
+            actor: "admin",
+            tool_id: toolId,
+            tool_version: binding.version,
+            source_sha256: binding.source_sha256,
+            credential_keys: Object.values(binding.env),
+            note: "collection delete garbage collection",
+          });
+        }
+        removeToolCacheCopies(toolCacheRoot, toolId);
+      }
+      // Then the collection's own binding (the grant refers to nothing now).
+      const binding = opts.credentials?.getCollectionBinding(id);
+      if (binding && opts.credentials) {
+        opts.credentials.deleteCollectionBinding(id);
+        opts.credentials.audit({
+          kind: "binding_delete",
+          actor: "admin",
+          collection_id: id,
+          collection_revision: binding.revision,
+          credential_keys: Object.values(binding.env),
+          note: "collection delete garbage collection",
+        });
+      }
+      collections.remove(id);
+      return reply.code(204).send();
+    });
+  }
 }
