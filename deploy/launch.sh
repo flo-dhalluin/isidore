@@ -233,6 +233,9 @@ log "Provisioning: compose + nginx + Let's Encrypt"
   printf 'ISIDORE_IMAGE_REGISTRY=%q\n' "$ISIDORE_IMAGE_REGISTRY"
   printf 'ISIDORE_IMAGE_TAG=%q\n' "$ISIDORE_IMAGE_TAG"
   printf 'PI_WEB_PACKAGE=%q\n' "$PI_WEB_PACKAGE"
+  # Forward the admin token so the remote .env below can pin it; unset => empty
+  # (isidore then generates one at startup). %q keeps shell metacharacters safe.
+  printf 'ISIDORE_TOKEN=%q\n' "${ISIDORE_TOKEN:-}"
   printf 'TELEGRAM_TOKEN_ENV=%q\n' "$TELEGRAM_TOKEN_ENV"
   printf 'TELEGRAM_CHATS=%q\n' "$TELEGRAM_CHATS"
   printf 'TELEGRAM_WEBHOOK_URL=%q\n' "$TELEGRAM_WEBHOOK_URL"
