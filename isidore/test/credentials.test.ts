@@ -939,3 +939,42 @@ test("PUT collection binding warns per member when the grant omits required env 
     await closeApp(app, dir);
   }
 });
+
+test("PUT /api/collections/:id/credentials does not warn for optional env vars covered by credential_defaults", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-credentials-"));
+  const settings = settingsFor(dir);
+  const registry = new ToolRegistry(toolsDir(settings), {});
+  const owner = { scope: "conversation" as const, rootId: COLLECTION_OWNER.rootId, taskId: COLLECTION_OWNER.taskId, origin: "web" };
+  const lister = registry.create(
+    { ...directToolInput("list-events"), required_credentials: ["NEXTCLOUD_PASSWORD", "NEXTCLOUD_TIMEOUT"] },
+    owner,
+  );
+  const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  const collection = collections.create(
+    {
+      name: "nextcloud-calendar",
+      description: "nextcloud",
+      required_credentials: ["NEXTCLOUD_PASSWORD", "NEXTCLOUD_TIMEOUT"],
+      credential_defaults: { NEXTCLOUD_TIMEOUT: "15" },
+    },
+    owner,
+    { toolIds: [lister.id] },
+  );
+  registry.setCollection(lister.id, collection.id);
+  const { app } = await createApp(settings);
+  try {
+    await app.inject({ method: "PUT", url: "/api/credentials/nc_pass", headers: adminAuth, payload: { value: "nc-password-value-123", kind: "secret" } });
+    const bound = await app.inject({
+      method: "PUT",
+      url: `/api/collections/${collection.id}/credentials`,
+      headers: adminAuth,
+      payload: { expected_revision: 1, env: { NEXTCLOUD_PASSWORD: "nc_pass" } },
+    });
+    assert.equal(bound.statusCode, 200, bound.body);
+    const body = bound.json();
+    assert.deepEqual(body.warnings, []);
+    assert.equal(body.binding.warnings, undefined);
+  } finally {
+    await closeApp(app, dir);
+  }
+});

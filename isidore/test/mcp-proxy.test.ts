@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import Fastify, { type FastifyInstance } from "fastify";
+import { CollectionRegistry } from "../src/collections.ts";
 import { CredentialStore } from "../src/credentials.ts";
 import { registerMcpProxy } from "../src/mcp-proxy.ts";
 import { Runner } from "../src/runner.ts";
@@ -588,6 +589,85 @@ test("a newly added collection member 404s through the proxy", async () => {
     });
     assert.equal(denied.statusCode, 404, denied.body);
     assert.equal(upstream.requests.length, 0, "an unpinned member never reaches the upstream");
+  } finally {
+    await app.close();
+    await upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP proxy expands collection credential_defaults when omitted from binding and allows binding override", async () => {
+  const upstream = await startUpstream();
+  const dir = mkdtempSync(join(tmpdir(), "isidore-mcp-proxy-"));
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const collections = new CollectionRegistry(join(dir, "collections"));
+  const credentials = new CredentialStore(join(dir, "state"));
+  const tokens = new TokenRegistry();
+  const ownerRootId = "t_owner";
+  const owner = { scope: "conversation" as const, rootId: ownerRootId, taskId: ownerRootId, origin: "task" };
+  const manifest = registry.create(
+    {
+      name: "cal-mcp",
+      kind: "mcp",
+      description: "calendar",
+      mcp: { url: upstream.url, headers: { Authorization: "Bearer ${CAL_TOKEN}", "X-Timeout": "${CAL_TIMEOUT}" } },
+      required_credentials: ["CAL_TOKEN", "CAL_TIMEOUT"],
+    },
+    owner,
+  );
+  const collection = collections.create(
+    {
+      name: "cal",
+      description: "calendar",
+      required_credentials: ["CAL_TOKEN", "CAL_TIMEOUT"],
+      credential_defaults: { CAL_TIMEOUT: "10" },
+    },
+    owner,
+    { toolIds: [manifest.id] },
+  );
+  registry.setCollection(manifest.id, collection.id);
+  credentials.put({ key: "cal_tok", value: "cal-secret-token-123", kind: "secret" });
+  credentials.putCollectionBinding({
+    collection_id: collection.id,
+    revision: 1,
+    members: { [manifest.id]: { version: manifest.version, source_sha256: manifest.provenance.sha256 } },
+    env: { CAL_TOKEN: "cal_tok" },
+    bound_by: "human",
+    bound_at: "2026-01-01T00:00:00.000000+00:00",
+  });
+  const app = Fastify();
+  registerMcpProxy(app, { registry, credentials, tokens, adminToken: "admin-test-token", collections });
+  const ownerTask = createTask("owner", { thread_id: ownerRootId });
+  const ownerToken = tokens.issue(ownerTask);
+  try {
+    const res1 = await app.inject({
+      method: "POST",
+      url: `/mcp/proxy/${manifest.id}`,
+      headers: bearer(ownerToken),
+      payload: rpc("tools/list") as never,
+    });
+    assert.equal(res1.statusCode, 200, res1.body);
+    assert.equal(upstream.requests[0].headers.authorization, "Bearer cal-secret-token-123");
+    assert.equal(upstream.requests[0].headers["x-timeout"], "10");
+
+    // Human override in binding.env takes precedence over credential_defaults.
+    credentials.put({ key: "cal_timeout", value: "45", kind: "config" });
+    credentials.putCollectionBinding({
+      collection_id: collection.id,
+      revision: 1,
+      members: { [manifest.id]: { version: manifest.version, source_sha256: manifest.provenance.sha256 } },
+      env: { CAL_TOKEN: "cal_tok", CAL_TIMEOUT: "cal_timeout" },
+      bound_by: "human",
+      bound_at: "2026-01-01T00:00:00.000000+00:00",
+    });
+    const res2 = await app.inject({
+      method: "POST",
+      url: `/mcp/proxy/${manifest.id}`,
+      headers: bearer(ownerToken),
+      payload: rpc("tools/list") as never,
+    });
+    assert.equal(res2.statusCode, 200, res2.body);
+    assert.equal(upstream.requests[1].headers["x-timeout"], "45");
   } finally {
     await app.close();
     await upstream.close();

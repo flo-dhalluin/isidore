@@ -39,6 +39,8 @@ export interface ToolCollection {
   owner_task_id: string | null;
   /** Shared env-var REQUEST (never a grant); member tools may inherit it. */
   required_credentials: string[];
+  /** Optional default values for credential env vars (env var name -> default string). */
+  credential_defaults?: Record<string, string>;
   tool_ids: string[];
   /** 1-based; increments on member add/remove/update. */
   revision: number;
@@ -51,6 +53,7 @@ export interface CollectionInput {
   name: string;
   description: string;
   required_credentials?: string[];
+  credential_defaults?: Record<string, string>;
 }
 
 export interface CollectionOwner {
@@ -89,6 +92,27 @@ function validateRequiredCredentials(input: unknown): string[] {
   return requiredCredentials as string[];
 }
 
+/** Shared credential_defaults validation for create() and update(). */
+function validateCredentialDefaults(input: unknown): Record<string, string> | undefined {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("credential_defaults must be an object mapping env var names to default strings");
+  }
+  const entries = Object.entries(input as Record<string, unknown>);
+  if (entries.length > MAX_REQUIRED_CREDENTIALS) {
+    throw new Error(`credential_defaults may name at most ${MAX_REQUIRED_CREDENTIALS} env vars`);
+  }
+  const defaults: Record<string, string> = {};
+  for (const [name, value] of entries) {
+    validateCredentialEnvName(name);
+    if (typeof value !== "string") {
+      throw new Error(`credential_defaults "${name}" must be a string`);
+    }
+    defaults[name] = value;
+  }
+  return Object.keys(defaults).length > 0 ? defaults : undefined;
+}
+
 /** Defensive shape check for an on-disk record; corrupt files are skipped, not trusted. */
 function isValidCollectionRecord(collection: unknown): collection is ToolCollection {
   if (!collection || typeof collection !== "object") return false;
@@ -105,6 +129,11 @@ function isValidCollectionRecord(collection: unknown): collection is ToolCollect
     (record.owner_root_id === null || typeof record.owner_root_id === "string") &&
     (record.owner_task_id === null || typeof record.owner_task_id === "string") &&
     Array.isArray(record.required_credentials) &&
+    (record.credential_defaults === undefined ||
+      (typeof record.credential_defaults === "object" &&
+        record.credential_defaults !== null &&
+        !Array.isArray(record.credential_defaults) &&
+        Object.values(record.credential_defaults).every((v) => typeof v === "string"))) &&
     Array.isArray(record.tool_ids) &&
     record.tool_ids.every((toolId) => typeof toolId === "string") &&
     Number.isInteger(record.revision) &&
@@ -191,6 +220,7 @@ export class CollectionRegistry {
       throw new Error("a pending global collection requires creator rootId and taskId (ownership is kept until human approval)");
     }
     const requiredCredentials = validateRequiredCredentials(input.required_credentials);
+    const credentialDefaults = validateCredentialDefaults(input.credential_defaults);
     const toolIds = opts.toolIds ?? [];
     if (toolIds.length > MAX_TOOLS_PER_CONVERSATION) {
       throw new Error(`a collection may hold at most ${MAX_TOOLS_PER_CONVERSATION} tools`);
@@ -214,6 +244,7 @@ export class CollectionRegistry {
       owner_root_id: unowned ? null : owner.rootId,
       owner_task_id: unowned ? null : owner.taskId,
       required_credentials: requiredCredentials,
+      ...(credentialDefaults !== undefined ? { credential_defaults: credentialDefaults } : {}),
       tool_ids: [...toolIds],
       revision: 1,
     };
@@ -277,19 +308,29 @@ export class CollectionRegistry {
    * binding's env — a human must re-review and re-bind (fail-closed preserved).
    * Validation runs BEFORE any mutation, so a refused patch changes nothing.
    */
-  update(id: string, patch: { required_credentials?: string[]; description?: string }): ToolCollection {
+  update(id: string, patch: { required_credentials?: string[]; credential_defaults?: Record<string, string>; description?: string }): ToolCollection {
     const collection = this.collections.get(id);
     if (!collection) throw new Error(`unknown collection: ${id}`);
-    if (!patch || typeof patch !== "object" || (patch.required_credentials === undefined && patch.description === undefined)) {
-      throw new Error("update requires required_credentials and/or description");
+    if (
+      !patch ||
+      typeof patch !== "object" ||
+      (patch.required_credentials === undefined && patch.credential_defaults === undefined && patch.description === undefined)
+    ) {
+      throw new Error("update requires required_credentials, credential_defaults and/or description");
     }
     if (patch.description !== undefined && (typeof patch.description !== "string" || patch.description.trim() === "")) {
       throw new Error("collection description must be a non-empty string");
     }
     const requiredCredentials =
       patch.required_credentials !== undefined ? validateRequiredCredentials(patch.required_credentials) : null;
+    const hasDefaultsPatch = patch.credential_defaults !== undefined;
+    const credentialDefaults = hasDefaultsPatch ? validateCredentialDefaults(patch.credential_defaults) : undefined;
     if (patch.description !== undefined) collection.description = patch.description;
     if (requiredCredentials !== null) collection.required_credentials = [...requiredCredentials];
+    if (hasDefaultsPatch) {
+      if (credentialDefaults !== undefined) collection.credential_defaults = credentialDefaults;
+      else delete collection.credential_defaults;
+    }
     collection.revision += 1;
     this.write(collection);
     return collection;

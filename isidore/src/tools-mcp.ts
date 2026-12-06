@@ -21,10 +21,10 @@
  * same-turn tool_result hook can register/disable tools live.
  *
  * Tool collections (collections.ts): collection_create (one-shot or empty),
- * collection_list, collection_get and collection_request_promotion, plus a
- * create-only collection_id on tool_create. Membership is live index state;
- * additions/updates/removals bump the collection revision so a human's
- * approval/binding pin breaks.
+ * collection_list, collection_get, collection_update and
+ * collection_request_promotion, plus a create-only collection_id on
+ * tool_create. Membership is live index state; additions/updates/removals bump
+ * the collection revision so a human's approval/binding pin breaks.
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { deny, resolveAuth, type Auth } from "./auth.ts";
@@ -452,7 +452,14 @@ function collectionCreate(opts: ToolsMcpOptions, args: Record<string, unknown>, 
       created.push(registry.create(input, owner, { forcePendingApproval }));
     }
     collection = collections.create(
-      { name: args.name as string, description: args.description as string, required_credentials: requiredCredentials as string[] | undefined },
+      {
+        name: args.name as string,
+        description: args.description as string,
+        required_credentials: requiredCredentials as string[] | undefined,
+        ...(args.credential_defaults !== undefined
+          ? { credential_defaults: args.credential_defaults as Record<string, string> }
+          : {}),
+      },
       owner,
       { toolIds: created.map((manifest) => manifest.id), forcePendingApproval },
     );
@@ -489,6 +496,31 @@ function collectionGet(opts: ToolsMcpOptions, args: Record<string, unknown>, cal
     tools.push({ index, manifest: withLiveStatus(manifest, index) });
   }
   return { collection, tools };
+}
+
+function collectionUpdate(opts: ToolsMcpOptions, args: Record<string, unknown>, caller: Caller): unknown {
+  const { collections } = opts;
+  if (!collections) throw new Error("collections are not available");
+  const collection = ownedCollection(collections, args.id, caller, true);
+  if (args.expected_revision !== undefined) {
+    if (typeof args.expected_revision !== "number" || !Number.isInteger(args.expected_revision) || args.expected_revision <= 0) {
+      throw new Error("expected_revision must be a positive integer");
+    }
+    if (args.expected_revision !== collection.revision) {
+      throw new Error(
+        `collection ${collection.id} is now at revision ${collection.revision}, not the expected revision ${args.expected_revision}`,
+      );
+    }
+  }
+  if (args.required_credentials === undefined && args.credential_defaults === undefined && args.description === undefined) {
+    throw new Error("nothing to update: pass required_credentials, credential_defaults and/or description");
+  }
+  const updated = collections.update(collection.id, {
+    ...(args.required_credentials !== undefined ? { required_credentials: args.required_credentials as string[] } : {}),
+    ...(args.credential_defaults !== undefined ? { credential_defaults: args.credential_defaults as Record<string, string> } : {}),
+    ...(args.description !== undefined ? { description: args.description as string } : {}),
+  });
+  return { collection: updated };
 }
 
 function collectionRequestPromotion(opts: ToolsMcpOptions, args: Record<string, unknown>, caller: Caller): unknown {
@@ -628,6 +660,10 @@ const TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "shared env vars every member expects; a member that omits its own inherits these",
         },
+        credential_defaults: {
+          ...STRING_MAP,
+          description: "optional default values for credential env vars (env var name -> default string); vars with defaults are optional to bind",
+        },
         scope: {
           type: "string",
           enum: ["task", "conversation", "global"],
@@ -665,6 +701,32 @@ const TOOL_DEFINITIONS = [
     name: "collection_get",
     description: "Read one of your conversation's collections (or an active global collection) with its member tools.",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  },
+  {
+    name: "collection_update",
+    description:
+      "Update a collection's description, required_credentials, and/or credential_defaults. Bumps the collection revision (marks any existing credential binding stale).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        description: { type: "string", description: "Updated collection description" },
+        required_credentials: {
+          type: "array",
+          items: { type: "string" },
+          description: "Updated shared env vars every member expects",
+        },
+        credential_defaults: {
+          ...STRING_MAP,
+          description: "Optional default values for credential env vars (env var name -> default string); vars with defaults are optional to bind",
+        },
+        expected_revision: {
+          type: "integer",
+          description: "Optional optimistic concurrency guard: fail if the collection's current revision differs",
+        },
+      },
+      required: ["id"],
+    },
   },
   {
     name: "collection_request_promotion",
@@ -713,7 +775,7 @@ function callTool(
     case "collection_create":
       payload = collectionCreate(
         opts,
-        assertArgs(rawArgs, new Set(["name", "description", "required_credentials", "scope", "tools"]), ["name", "description"]),
+        assertArgs(rawArgs, new Set(["name", "description", "required_credentials", "credential_defaults", "scope", "tools"]), ["name", "description"]),
         caller,
       );
       break;
@@ -722,6 +784,13 @@ function callTool(
       break;
     case "collection_get":
       payload = collectionGet(opts, assertArgs(rawArgs, new Set(["id"]), ["id"]), caller);
+      break;
+    case "collection_update":
+      payload = collectionUpdate(
+        opts,
+        assertArgs(rawArgs, new Set(["id", "description", "required_credentials", "credential_defaults", "expected_revision"]), ["id"]),
+        caller,
+      );
       break;
     case "collection_request_promotion":
       payload = collectionRequestPromotion(opts, assertArgs(rawArgs, new Set(["id", "reason"]), ["id", "reason"]), caller);

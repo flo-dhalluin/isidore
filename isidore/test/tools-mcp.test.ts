@@ -137,6 +137,7 @@ test("protocol: initialize, notifications, ping, tools/list, 405s, batches, sess
       "collection_get",
       "collection_list",
       "collection_request_promotion",
+      "collection_update",
       "tool_create",
       "tool_disable",
       "tool_get",
@@ -1029,6 +1030,7 @@ test("collections: another conversation gets unknown collection and cannot join"
     const id = created.structuredContent.collection.id as string;
     for (const [name, args] of [
       ["collection_get", { id }],
+      ["collection_update", { id, description: "hijack" }],
       ["collection_request_promotion", { id, reason: "mine now" }],
     ] as const) {
       const result = await call(app, b.token, name, args);
@@ -1392,6 +1394,81 @@ test("collection_create rolls back the collection record when cache staging fail
     });
     assert.ok(!retried.isError, JSON.stringify(retried));
     assert.equal(retried.structuredContent.collection.revision, 1);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collection_update: updates description/required_credentials/credential_defaults, enforces ownership and expected_revision", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-tools-mcp-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  const { token } = conversation(tokens);
+  const { token: otherToken } = conversation(tokens);
+  try {
+    const created = await call(app, token, "collection_create", {
+      name: "cal",
+      description: "v1",
+      required_credentials: ["WEBCAL_URL", "WEBCAL_TIMEOUT"],
+      credential_defaults: { WEBCAL_TIMEOUT: "10" },
+      tools: [nestedCommand("list_events")],
+    });
+    assert.ok(!created.isError, JSON.stringify(created));
+    const collectionId = created.structuredContent.collection.id as string;
+    assert.deepEqual(created.structuredContent.collection.credential_defaults, { WEBCAL_TIMEOUT: "10" });
+
+    // Empty update is refused.
+    const empty = await call(app, token, "collection_update", { id: collectionId });
+    assert.equal(empty.isError, true);
+
+    // Mismatched expected_revision is refused without bumping revision.
+    const stale = await call(app, token, "collection_update", {
+      id: collectionId,
+      expected_revision: 99,
+      description: "v2",
+    });
+    assert.equal(stale.isError, true);
+
+    // Valid update bumps revision.
+    const updated = await call(app, token, "collection_update", {
+      id: collectionId,
+      expected_revision: 1,
+      description: "v2",
+      required_credentials: ["WEBCAL_URL", "WEBCAL_TIMEOUT", "WEBCAL_TZ"],
+      credential_defaults: { WEBCAL_TIMEOUT: "30", WEBCAL_TZ: "UTC" },
+    });
+    assert.ok(!updated.isError, JSON.stringify(updated));
+    assert.equal(updated.structuredContent.collection.revision, 2);
+    assert.equal(updated.structuredContent.collection.description, "v2");
+    assert.deepEqual(updated.structuredContent.collection.required_credentials, ["WEBCAL_URL", "WEBCAL_TIMEOUT", "WEBCAL_TZ"]);
+    assert.deepEqual(updated.structuredContent.collection.credential_defaults, { WEBCAL_TIMEOUT: "30", WEBCAL_TZ: "UTC" });
+
+    // Another conversation cannot update it.
+    const cross = await call(app, otherToken, "collection_update", { id: collectionId, description: "x" });
+    assert.equal(cross.isError, true);
+
+    // Promote to active global: agent can no longer mutate it; admin can.
+    const prom = await call(app, token, "collection_request_promotion", { id: collectionId, reason: "share" });
+    assert.ok(!prom.isError, JSON.stringify(prom));
+    const approved = await app.inject({
+      method: "POST",
+      url: `/api/collections/${collectionId}/approve`,
+      headers: bearer(ADMIN),
+      payload: { expected_revision: 2 },
+    });
+    assert.equal(approved.statusCode, 200);
+
+    const agentOnGlobal = await call(app, token, "collection_update", { id: collectionId, description: "agent edit" });
+    assert.equal(agentOnGlobal.isError, true);
+
+    const adminOnGlobal = await call(app, ADMIN, "collection_update", {
+      id: collectionId,
+      credential_defaults: { WEBCAL_TIMEOUT: "60" },
+    });
+    assert.ok(!adminOnGlobal.isError, JSON.stringify(adminOnGlobal));
+    assert.equal(adminOnGlobal.structuredContent.collection.revision, 3);
+    assert.deepEqual(adminOnGlobal.structuredContent.collection.credential_defaults, { WEBCAL_TIMEOUT: "60" });
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

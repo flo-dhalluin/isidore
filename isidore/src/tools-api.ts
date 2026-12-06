@@ -492,9 +492,10 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return reply.code(400).send({ error: "body must be a JSON object" });
       }
-      const { expected_revision, required_credentials, description } = body as {
+      const { expected_revision, required_credentials, credential_defaults, description } = body as {
         expected_revision?: unknown;
         required_credentials?: unknown;
+        credential_defaults?: unknown;
         description?: unknown;
       };
       if (typeof expected_revision !== "number" || !Number.isInteger(expected_revision) || expected_revision <= 0) {
@@ -505,13 +506,14 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
           error: `collection ${id} is now at revision ${collection.revision}, not the reviewed revision ${expected_revision}; re-review before editing`,
         });
       }
-      if (required_credentials === undefined && description === undefined) {
-        return reply.code(400).send({ error: "nothing to update: pass required_credentials and/or description" });
+      if (required_credentials === undefined && credential_defaults === undefined && description === undefined) {
+        return reply.code(400).send({ error: "nothing to update: pass required_credentials, credential_defaults and/or description" });
       }
       let updated: ToolCollection;
       try {
         updated = collections.update(id, {
           ...(required_credentials !== undefined ? { required_credentials: required_credentials as string[] } : {}),
+          ...(credential_defaults !== undefined ? { credential_defaults: credential_defaults as Record<string, string> } : {}),
           ...(description !== undefined ? { description: description as string } : {}),
         });
       } catch (error) {

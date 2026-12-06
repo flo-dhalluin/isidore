@@ -127,6 +127,7 @@ export async function createApp(
     toolsUrl: settings.toolsUrl,
     uploadsRoot,
     credentials,
+    collections,
     // Loopback base for the MCP credential proxy (Phase 1b) and the worker's
     // declarative approval gate: bound MCP tools' urls are rewritten to this
     // app so the worker never holds the real upstream URL or credential
@@ -189,7 +190,7 @@ export async function createApp(
 
   // MCP credential proxy (Phase 1b): task-token-authenticated loopback route
   // that injects human-bound headers upstream and strips them from responses.
-  registerMcpProxy(app, { registry, credentials, tokens, adminToken });
+  registerMcpProxy(app, { registry, credentials, tokens, adminToken, collections });
 
   // Human admin surface (Phase 4): /api/tools is ADMIN-ONLY (task tokens get
   // 401). Approval here is the only path that makes a tool active+global.
