@@ -56,8 +56,12 @@ function positiveInt(raw: unknown): number | null {
  * grants are legitimate (e.g. read-only members) — but the omission must be
  * visible at bind time, not only as a runtime failure.
  */
-function coverageGaps(required: string[] | undefined, env: Record<string, unknown>): string[] {
-  return (required ?? []).filter((name) => !(name in env));
+function coverageGaps(
+  required: string[] | undefined,
+  env: Record<string, unknown>,
+  defaults?: Record<string, string>,
+): string[] {
+  return (required ?? []).filter((name) => !(name in env) && !(defaults && name in defaults));
 }
 
 /** A binding is stale when the tool moved past the reviewed version, was removed, or its source changed. */
@@ -384,14 +388,15 @@ export function registerCredentialsApi(app: FastifyInstance, opts: CredentialsAp
       // Non-blocking coverage warnings (issue #42): diff the grant against the
       // collection's declaration AND every member manifest's declaration, so
       // an under-declared collection cannot hide a member's missing env name.
+      const defaults = collection.credential_defaults;
       const warnings: string[] = [];
-      const declaredGaps = coverageGaps(collection.required_credentials, env as Record<string, unknown>);
+      const declaredGaps = coverageGaps(collection.required_credentials, env as Record<string, unknown>, defaults);
       if (declaredGaps.length > 0) {
         warnings.push(`collection declares required env not covered by the grant: ${declaredGaps.join(", ")}`);
       }
       const missingNames = new Set<string>(declaredGaps);
       for (const manifest of memberManifests) {
-        const gaps = coverageGaps(manifest.required_credentials, env as Record<string, unknown>);
+        const gaps = coverageGaps(manifest.required_credentials, env as Record<string, unknown>, defaults);
         if (gaps.length === 0) continue;
         warnings.push(`${manifest.name} (${manifest.id}): grant does not cover required env: ${gaps.join(", ")}`);
         for (const name of gaps) missingNames.add(name);

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { CollectionRegistry } from "./collections.ts";
 import type { CredentialStore, ToolCredentialValue, ToolCredentials } from "./credentials.ts";
 import { MAX_APPROVAL_TIMEOUT_S, type ApprovalStore } from "./approvals.ts";
 import { createTask, isDone, rootId, type Task, type TaskStore, utcnow } from "./store.ts";
@@ -51,6 +52,8 @@ export interface RunnerOptions {
    * stdin; without it no credentials are injected.
    */
   credentials?: CredentialStore;
+  /** Collection registry; used to resolve collection-level credential_defaults. */
+  collections?: CollectionRegistry;
   /**
    * Loopback base URL of this app (e.g. `http://127.0.0.1:8920`) for the MCP
    * credential proxy (Phase 1b). When set, a bound MCP tool's `mcp.url` is
@@ -390,6 +393,7 @@ export class Runner {
   private readonly toolsUrl: string | null;
   private readonly uploadsRoot: string;
   private readonly credentials: CredentialStore | null;
+  private readonly collections: CollectionRegistry | null;
   private readonly mcpProxyBaseUrl: string | null;
   private readonly approvals: ApprovalStore | null;
   private readonly procs = new Map<string, ChildProcess>();
@@ -418,6 +422,7 @@ export class Runner {
     this.toolsUrl = options.toolsUrl ?? this.baseEnv.ISIDORE_TOOLS_URL ?? null;
     this.uploadsRoot = options.uploadsRoot ?? join(this.baseEnv.ISIDORE_STATE ?? "/state", "uploads");
     this.credentials = options.credentials ?? null;
+    this.collections = options.collections ?? null;
     this.mcpProxyBaseUrl = options.mcpProxyBaseUrl ?? null;
     this.approvals = options.approvals ?? null;
     this.sweepToolCacheStaging();
@@ -568,10 +573,33 @@ export class Runner {
       }
       return this.buildValues(direct, credentials, manifest);
     }
-    // 2. Collection fallback: only for a member of a bound collection.
+    // 2. Collection fallback: only for a member of a collection.
     if (!index?.collection_id) return null;
+    const collectionRecord = this.collections?.get(index.collection_id);
+    const defaults = collectionRecord?.credential_defaults;
     const collection = credentials.getCollectionBinding(index.collection_id);
-    if (!collection) return null;
+    if (!collection) {
+      // No human binding yet: if the collection provides defaults for EVERY
+      // variable the tool requires (or the tool requires none and defaults are
+      // configured), inject those non-secret defaults directly.
+      if (!defaults || Object.keys(defaults).length === 0) return null;
+      if (!this.registry || index.status !== "active") return null;
+      const missing = (manifest.required_credentials ?? []).filter((name) => !(name in defaults));
+      if (missing.length > 0) return null;
+      const values: Record<string, ToolCredentialValue> = {};
+      for (const [name, value] of Object.entries(defaults)) {
+        values[name] = { value, kind: "config" };
+      }
+      return {
+        binding: {
+          version: manifest.version,
+          source_sha256: manifest.provenance.sha256,
+          env: {},
+          collection_id: index.collection_id,
+        },
+        values,
+      };
+    }
     const grant: ResolvedBinding = {
       // Default to the resolved version/hash; replaced by the member pin below.
       version: manifest.version,
@@ -597,7 +625,7 @@ export class Runner {
     // keeps its exact-version invariant.
     grant.version = pinned.version;
     grant.source_sha256 = pinned.source_sha256;
-    return this.buildValues(grant, credentials, manifest);
+    return this.buildValues(grant, credentials, manifest, defaults);
   }
 
   /**
@@ -613,12 +641,20 @@ export class Runner {
     binding: ResolvedBinding,
     credentials: CredentialStore,
     manifest: ToolManifest,
+    defaults?: Record<string, string>,
   ): { binding: ResolvedBinding; values: Record<string, ToolCredentialValue> } | { binding: ResolvedBinding; reason: string; incomplete?: boolean } {
-    const missing = (manifest.required_credentials ?? []).filter((name) => !(name in binding.env));
+    const missing = (manifest.required_credentials ?? []).filter(
+      (name) => !(name in binding.env) && !(defaults && name in defaults),
+    );
     if (missing.length > 0) {
       return { binding, reason: `grant does not cover required env: ${missing.join(", ")}`, incomplete: true };
     }
     const values: Record<string, ToolCredentialValue> = {};
+    if (defaults) {
+      for (const [name, value] of Object.entries(defaults)) {
+        values[name] = { value, kind: "config" };
+      }
+    }
     for (const [name, key] of Object.entries(binding.env)) {
       const record = credentials.get(key);
       if (!record) return { binding, reason: `references missing credential "${key}"` };
@@ -710,7 +746,10 @@ export class Runner {
         this.dropBinding(resolvedBinding.binding, manifest, resolvedBinding.reason, warnings, resolvedBinding.incomplete === true);
         continue;
       }
-      const boundNames = new Set(Object.keys(resolvedBinding.binding.env));
+      const boundNames = new Set([
+        ...Object.keys(resolvedBinding.binding.env),
+        ...Object.keys(resolvedBinding.values),
+      ]);
       const headers: Record<string, string> = {};
       for (const [name, value] of Object.entries(manifest.mcp.headers ?? {})) {
         // Drop any header that interpolates a bound env name; the proxy injects

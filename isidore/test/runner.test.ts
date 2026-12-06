@@ -1737,3 +1737,88 @@ test("a direct per-tool grant omitting a required env var drops fail-closed; cov
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("collection credential_defaults supply optional env vars as config and are overridden by bound credentials", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  const store = new TaskStore(join(dir, "tasks"));
+  const registry = new ToolRegistry(join(dir, "tools"), {});
+  const collections = new CollectionRegistry(join(dir, "collections"));
+  const credentials = new CredentialStore(join(dir, "state"));
+  const owner = { scope: "conversation" as const, rootId: "t_conv", taskId: "t_conv-1", origin: "task" };
+  const manifest = registry.create(
+    {
+      name: "cal_list",
+      kind: "command",
+      description: "list",
+      input_schema: { type: "object", properties: {} },
+      command: { argv: ["sh", "-c", "echo list"], files: {} },
+      required_credentials: ["CAL_TOKEN", "CAL_TIMEOUT"],
+    },
+    owner,
+  );
+  const collection = collections.create(
+    {
+      name: "cal",
+      description: "calendar",
+      required_credentials: ["CAL_TOKEN", "CAL_TIMEOUT"],
+      credential_defaults: { CAL_TIMEOUT: "10" },
+    },
+    owner,
+    { toolIds: [manifest.id] },
+  );
+  registry.setCollection(manifest.id, collection.id);
+  credentials.put({ key: "cal_tok", value: "cal-secret-token-123", kind: "secret" });
+  const pin = { [manifest.id]: { version: manifest.version, source_sha256: manifest.provenance.sha256 } };
+  credentials.putCollectionBinding({
+    collection_id: collection.id,
+    revision: 1,
+    members: pin,
+    env: { CAL_TOKEN: "cal_tok" },
+    bound_by: "human",
+    bound_at: "2026-01-01T00:00:00.000000+00:00",
+  });
+  const runner = new Runner({
+    store,
+    workspaceRoot: join(dir, "ws"),
+    workerScript: fakeWorker(dir, "cat > request.json\n"),
+    workerBin: "sh",
+    maxWorkers: 1,
+    timeout: null,
+    model: null,
+    mode: "print",
+    unsafeNoSandbox: true,
+    registry,
+    toolCacheRoot: join(dir, "tool-cache"),
+    credentials,
+    collections,
+  });
+  try {
+    const first = await runAndRead(runner, store);
+    const shipped1 = (first.request.toolCredentials ?? {}) as Record<string, { env: Record<string, unknown> }>;
+    assert.deepEqual(shipped1[manifest.id].env, {
+      CAL_TOKEN: { value: "cal-secret-token-123", kind: "secret" },
+      CAL_TIMEOUT: { value: "10", kind: "config" },
+    });
+    assert.ok(!first.task.warnings.some((w) => w.includes("credential_binding_incomplete")));
+
+    // Binding CAL_TIMEOUT explicitly overrides the collection default.
+    credentials.put({ key: "cal_timeout", value: "45", kind: "config" });
+    credentials.putCollectionBinding({
+      collection_id: collection.id,
+      revision: 1,
+      members: pin,
+      env: { CAL_TOKEN: "cal_tok", CAL_TIMEOUT: "cal_timeout" },
+      bound_by: "human",
+      bound_at: "2026-01-01T00:00:00.000000+00:00",
+    });
+    const second = await runAndRead(runner, store);
+    const shipped2 = (second.request.toolCredentials ?? {}) as Record<string, { env: Record<string, unknown> }>;
+    assert.deepEqual(shipped2[manifest.id].env, {
+      CAL_TOKEN: { value: "cal-secret-token-123", kind: "secret" },
+      CAL_TIMEOUT: { value: "45", kind: "config" },
+    });
+  } finally {
+    await runner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

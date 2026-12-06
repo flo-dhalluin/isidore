@@ -332,6 +332,7 @@ function collectionBindingSection(collection, members) {
   const stale = !!info.stale;
   const staleMembers = Array.isArray(info.stale_members) ? info.stale_members : [];
   const required = Array.isArray(collection.required_credentials) ? collection.required_credentials : [];
+  const defaults = collection.credential_defaults && typeof collection.credential_defaults === "object" ? collection.credential_defaults : {};
   // Union of the members' declared requirements (issue #42): a name a member
   // requires but the collection never declared must still be visible and
   // bindable from this card, and loudly flagged as undeclared.
@@ -340,15 +341,18 @@ function collectionBindingSection(collection, members) {
     const declared = entry.manifest && Array.isArray(entry.manifest.required_credentials) ? entry.manifest.required_credentials : [];
     for (const name of declared) if (!memberRequired.includes(name)) memberRequired.push(name);
   }
-  if (!required.length && !binding && !memberRequired.length) return "";
+  if (!required.length && !binding && !memberRequired.length && !Object.keys(defaults).length) return "";
 
   const env = (binding && binding.env) || {};
   const names = required.slice();
   for (const name of memberRequired) if (!names.includes(name)) names.push(name);
+  for (const name of Object.keys(defaults)) if (!names.includes(name)) names.push(name);
   for (const name of Object.keys(env)) if (!names.includes(name)) names.push(name);
   const rows = names.length
     ? names.map((name) => {
         const chosen = env[name] || "";
+        const hasDefault = Object.prototype.hasOwnProperty.call(defaults, name);
+        const defaultLabel = hasDefault ? `(optional — default: ${esc(defaults[name])})` : "(choose credential)";
         // Same orphaned-credential handling as the per-tool form: a force-deleted
         // credential must surface loudly and never be submitted as a valid choice.
         const orphaned = chosen !== "" && !credentialKeys.includes(chosen);
@@ -362,7 +366,7 @@ function collectionBindingSection(collection, members) {
           ? `<span class="orphan">⚠️ bound credential “${esc(chosen)}” no longer exists — choose a replacement or unbind</span>`
           : "";
         return `<div class="env-row"><code>${esc(name)}</code><span class="arrow">→</span>
-          <select data-env-name="${esc(name)}"${orphaned ? ' data-orphaned="true"' : ""}><option value="">(choose credential)</option>${orphanOption}${options}</select>${warning}</div>`;
+          <select data-env-name="${esc(name)}"${orphaned ? ' data-orphaned="true"' : ""}><option value="">${defaultLabel}</option>${orphanOption}${options}</select>${warning}</div>`;
       }).join("")
     : '<p class="hint">This collection declares no <code>required_credentials</code>; a binding can still name an env var.</p>';
 
@@ -397,7 +401,7 @@ function collectionBindingSection(collection, members) {
     : "";
   // Coverage indicator (issue #42): member-required names the collection never
   // declared, plus the bind-time warnings stored on the grant itself.
-  const undeclared = memberRequired.filter((name) => !required.includes(name));
+  const undeclared = memberRequired.filter((name) => !required.includes(name) && !Object.prototype.hasOwnProperty.call(defaults, name));
   const coverageWarning = undeclared.length
     ? `<div class="warnbox">⚠️ members require ${undeclared.map((n) => `<code>${esc(n)}</code>`).join(", ")} — not declared on this collection. Bind them below and use “edit” to add them to <code>required_credentials</code> so future reviews declare them.</div>`
     : "";

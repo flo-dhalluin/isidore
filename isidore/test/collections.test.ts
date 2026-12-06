@@ -330,7 +330,7 @@ test("CollectionRegistry: update() repairs required_credentials/description and 
       { toolIds: ["tl_a"] },
     );
     assert.throws(() => registry.update("col_nope", { description: "x" }), /unknown collection/);
-    assert.throws(() => registry.update(collection.id, {}), /required_credentials and\/or description/);
+    assert.throws(() => registry.update(collection.id, {}), /required_credentials.*description/);
     // Same validation as create(): denylist, env-name shape, duplicates.
     assert.throws(() => registry.update(collection.id, { required_credentials: ["PATH"] }), /not allowed/);
     assert.throws(() => registry.update(collection.id, { required_credentials: ["lowercase"] }), /must match/);
@@ -362,6 +362,56 @@ test("CollectionRegistry: update() repairs required_credentials/description and 
     assert.equal(cleared.revision, 3);
     assert.deepEqual(cleared.required_credentials, []);
     assert.equal(cleared.description, "repaired");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CollectionRegistry: credential_defaults create, update, validate and reload", () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-collections-"));
+  try {
+    const registry = new CollectionRegistry(dir);
+    assert.throws(
+      () =>
+        registry.create(
+          { name: "bad", description: "d", credential_defaults: { "1BAD": "x" } },
+          { scope: "conversation", rootId: "t_1", taskId: "t_1", origin: "web" },
+        ),
+      /env name/,
+    );
+    assert.throws(
+      () =>
+        registry.create(
+          { name: "bad2", description: "d", credential_defaults: { OK_NAME: 123 as unknown as string } },
+          { scope: "conversation", rootId: "t_1", taskId: "t_1", origin: "web" },
+        ),
+      /must be a string/,
+    );
+
+    const collection = registry.create(
+      {
+        name: "cal",
+        description: "calendar",
+        required_credentials: ["WEBCAL_URL", "WEBCAL_TIMEOUT"],
+        credential_defaults: { WEBCAL_TIMEOUT: "10" },
+      },
+      { scope: "conversation", rootId: "t_1", taskId: "t_1", origin: "web" },
+    );
+    assert.deepEqual(collection.credential_defaults, { WEBCAL_TIMEOUT: "10" });
+
+    const reloaded = new CollectionRegistry(dir);
+    assert.deepEqual(reloaded.get(collection.id)?.credential_defaults, { WEBCAL_TIMEOUT: "10" });
+
+    const updated = reloaded.update(collection.id, {
+      credential_defaults: { WEBCAL_TIMEOUT: "30", WEBCAL_TZ: "UTC" },
+    });
+    assert.equal(updated.revision, 2);
+    assert.deepEqual(updated.credential_defaults, { WEBCAL_TIMEOUT: "30", WEBCAL_TZ: "UTC" });
+
+    // Clearing credential_defaults with {} removes the field.
+    const cleared = reloaded.update(collection.id, { credential_defaults: {} });
+    assert.equal(cleared.revision, 3);
+    assert.equal(cleared.credential_defaults, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

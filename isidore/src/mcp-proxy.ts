@@ -30,6 +30,7 @@
 import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { deny, resolveAuth, type Auth } from "./auth.ts";
+import type { CollectionRegistry } from "./collections.ts";
 import type { CredentialStore } from "./credentials.ts";
 import type { TaskScope, TokenRegistry } from "./tokens.ts";
 import type { ToolIndex, ToolRegistry } from "./tools.ts";
@@ -40,6 +41,8 @@ export interface McpProxyOptions {
   tokens: TokenRegistry;
   /** Effective admin token (createApp's generated fallback included). */
   adminToken: string;
+  /** Collection registry; used to resolve collection-level credential_defaults. */
+  collections?: CollectionRegistry;
 }
 
 /** Hop-by-hop headers (RFC 7230 §6.1) that must not be forwarded. */
@@ -110,6 +113,7 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
     let boundEnv: Record<string, string>;
     let pinnedVersion: number;
     let pinnedSha256: string;
+    const defaults = index.collection_id ? opts.collections?.get(index.collection_id)?.credential_defaults : undefined;
     const direct = credentials.getBinding(toolId);
     if (direct) {
       boundEnv = direct.env;
@@ -117,11 +121,21 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
       pinnedSha256 = direct.source_sha256;
     } else {
       const collection = index.collection_id ? credentials.getCollectionBinding(index.collection_id) : undefined;
-      const pinned = collection?.members[toolId];
-      if (!collection || !pinned) return notFound(reply);
-      boundEnv = collection.env;
-      pinnedVersion = pinned.version;
-      pinnedSha256 = pinned.source_sha256;
+      if (collection) {
+        const pinned = collection.members[toolId];
+        if (!pinned) return notFound(reply);
+        boundEnv = collection.env;
+        pinnedVersion = pinned.version;
+        pinnedSha256 = pinned.source_sha256;
+      } else if (defaults && Object.keys(defaults).length > 0) {
+        const currentManifest = registry.get(toolId, index.current_version);
+        if (!currentManifest) return notFound(reply);
+        boundEnv = {};
+        pinnedVersion = index.current_version;
+        pinnedSha256 = currentManifest.provenance.sha256;
+      } else {
+        return notFound(reply);
+      }
     }
 
     // Fail closed on every mismatch (§1.2.2). A stale/removed binding is
@@ -133,7 +147,9 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
     // Coverage (issue #42): a grant omitting a declared required env name is
     // incomplete — fail closed here too, never forward with a silently
     // loosened header set (mirrors runner.ts buildValues).
-    if ((manifest.required_credentials ?? []).some((name) => !(name in boundEnv))) return notFound(reply);
+    if ((manifest.required_credentials ?? []).some((name) => !(name in boundEnv) && !(defaults && name in defaults))) {
+      return notFound(reply);
+    }
 
     // Expand the reviewed `${ENV}` header templates from the credential store.
     // A bound env whose credential is missing aborts the request (fail closed);
@@ -145,14 +161,20 @@ export function registerMcpProxy(app: FastifyInstance, opts: McpProxyOptions): v
       let missing = false;
       const value = template.replace(HEADER_TEMPLATE, (match, env: string) => {
         const key = boundEnv[env];
-        if (!key) return match;
-        referencedBound = true;
-        const record = credentials.get(key);
-        if (!record) {
-          missing = true;
-          return match;
+        if (key) {
+          referencedBound = true;
+          const record = credentials.get(key);
+          if (!record) {
+            missing = true;
+            return match;
+          }
+          return record.value;
         }
-        return record.value;
+        if (defaults && env in defaults) {
+          referencedBound = true;
+          return defaults[env];
+        }
+        return match;
       });
       if (missing) return notFound(reply);
       if (/[\r\n\0]/.test(value)) return notFound(reply);
