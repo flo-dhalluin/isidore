@@ -322,7 +322,7 @@ API: `POST /api/tools` (human authoring, incl. extensions),
 `rollback {version}` (any recorded immutable version) and
 `DELETE /api/tools/<id>` — all admin-token only; task tokens get 401.
 
-Limits: 32 tools per conversation, 16 KB per manifest, 64 KB of source per
+Limits: 32 tools per conversation, 200 KB per manifest, 64 KB of source per
 version, command tools capped at 120 s per call (30 s default) with output
 truncated at 4000 characters per stream.
 

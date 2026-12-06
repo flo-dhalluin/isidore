@@ -349,7 +349,7 @@ work.
 | Limit | Value |
 |---|---|
 | tools per conversation (incl. pending globals) | 32 |
-| manifest size | 16 KB |
+| manifest size | 200 KB |
 | command source per version (≤16 files) | 64 KB |
 | command timeout | 120 s max, 30 s default |
 | command stdout/stderr | truncated at `MAX_EVENT_TEXT` (4000 chars) each |

@@ -14,7 +14,7 @@ export const MAX_TOOLS_PER_CONVERSATION = 32;
 export const MAX_COLLECTIONS_PER_CONVERSATION = 16;
 
 /** Maximum serialized manifest.json size in bytes, per version. */
-export const MAX_MANIFEST_BYTES = 16_000;
+export const MAX_MANIFEST_BYTES = 200_000;
 
 /** Maximum total source-file bytes per tool version. */
 export const MAX_SOURCE_BYTES = 64_000;
