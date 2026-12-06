@@ -20,9 +20,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PI_SKIP_VERSION_CHECK=1 \
     PI_TELEMETRY=0
 
+# python3 gives agent tasks a Python runtime: the interpreter and stdlib live
+# under /usr (already Landlock --rx in buildSandboxArgs) and $TMPDIR points
+# inside the writable workspace, so no sandbox allow-list changes are needed.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git jq less procps ripgrep fd-find unzip \
+      bash ca-certificates curl git jq less procps python3 ripgrep fd-find unzip \
  && ln -sf "$(command -v fdfind)" /usr/local/bin/fd \
  && rm -rf /var/lib/apt/lists/*
 
