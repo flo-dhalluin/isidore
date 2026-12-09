@@ -984,6 +984,41 @@ export class ToolRegistry {
     return join(this.root, id, String(v), "files");
   }
 
+  /**
+   * Read one version's immutable source files (relative path -> text).
+   * Command sources are also inside the manifest (`command.files`), but
+   * EXTENSION sources live only on disk - the manifest keeps `extension.entry`
+   * alone - so export code must read them here to stay self-contained.
+   * Unreadable trees are reported as null; individual unreadable files are
+   * skipped (the version dir is immutable and service-written).
+   */
+  sourceFiles(id: string, version?: number): Record<string, string> | null {
+    const dir = this.filesDir(id, version);
+    if (!dir) return null;
+    const files: Record<string, string> = {};
+    const walk = (abs: string, prefix: string): void => {
+      let entries;
+      try {
+        entries = readdirSync(abs, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory()) walk(join(abs, entry.name), rel);
+        else if (entry.isFile()) {
+          try {
+            files[rel] = readFileSync(join(abs, entry.name), "utf8");
+          } catch {
+            // unreadable file: skip it, export stays best-effort
+          }
+        }
+      }
+    };
+    walk(dir, "");
+    return files;
+  }
+
   setStatus(id: string, status: ToolStatus): boolean {
     if (!TOOL_STATUSES.has(status)) throw new Error(`invalid tool status: ${status}`);
     const index = this.indexes.get(id);

@@ -41,6 +41,7 @@ import { deny, resolveAuth } from "./auth.ts";
 import type { CollectionRegistry, ToolCollection } from "./collections.ts";
 import { collectionBindingStatus } from "./credentials-api.ts";
 import type { CredentialStore } from "./credentials.ts";
+import { utcnow } from "./store.ts";
 import { removeToolCacheCopies, stageToolCache } from "./tool-cache.ts";
 import type { TokenRegistry } from "./tokens.ts";
 import { mcpNamespaceKey, withLiveState, type ResolvedTool, type ToolIndex, type ToolInput, type ToolKind, type ToolManifest, type ToolRegistry, type ToolScope, type ToolStatus } from "./tools.ts";
@@ -198,7 +199,7 @@ function parseVersion(raw: unknown): number | null {
   return Number.isSafeInteger(version) && version > 0 ? version : null;
 }
 
-/** Flat authoring fields accepted by POST /api/tools (whitelist). */
+/** Flat authoring fields accepted by every write path (whitelist). */
 const CREATE_ARGS: ReadonlySet<string> = new Set([
   "name",
   "kind",
@@ -217,6 +218,220 @@ const CREATE_ARGS: ReadonlySet<string> = new Set([
   "approval_timeout_seconds",
 ]);
 
+/**
+ * `isidore.tools.bundle/v1`: the portable export/import format (admin API and
+ * the /tools panel). It is deliberately flat enough that the same JSON can be
+ * POSTed back to /api/tools one tool at a time, and self-contained enough that
+ * sources travel with it: command sources inside `manifest.command.files`,
+ * extension sources (which the manifest does not carry) inside the entry's
+ * `import.files`, read from the immutable version dir. No /state/tools access
+ * is needed on the importing instance.
+ *
+ * NOT in the bundle (service-side, human-owned state): credential bindings and
+ * secrets, collection credential bindings, approvals, and the collection
+ * itself (only a {id,name} reference is exported for context; import creates
+ * standalone global tools).
+ */
+export const TOOLS_BUNDLE_FORMAT = "isidore.tools.bundle/v1";
+
+/** A bundle entry: the immutable record plus the ready-to-POST body. */
+export interface ToolsBundleTool {
+  id: string;
+  name: string;
+  kind: ToolKind;
+  version: number;
+  scope: ToolScope;
+  status: ToolStatus;
+  origin: string | null;
+  created_at: string | null;
+  sha256: string | null;
+  required_credentials: string[];
+  collection: { id: string; name: string | null } | null;
+  manifest: ToolManifest;
+  /** Flat body accepted by POST /api/tools (no id/version/scope/provenance). */
+  import: Record<string, unknown>;
+}
+
+export interface ToolsBundle {
+  format: typeof TOOLS_BUNDLE_FORMAT;
+  exported_at: string;
+  source: { service: string; tool_count: number };
+  tools: ToolsBundleTool[];
+}
+
+/** Per-tool outcome of POST /api/tools/import. */
+export interface ToolsImportReport {
+  ok: boolean;
+  format: string;
+  dry_run: boolean;
+  on_existing: "skip" | "fail";
+  created: Array<{ id: string; name: string; version: number }>;
+  planned: Array<{ name: string; kind: ToolKind }>;
+  skipped: Array<{ name: string; reason: string }>;
+  failed: Array<{ name: string; error: string }>;
+}
+
+/** Parse failure carrying the HTTP status the route should answer with. */
+class ToolBodyError extends Error {
+  readonly status: 400 | 409;
+  constructor(message: string, status: 400 | 409) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Flat authoring body -> ToolInput (the single validation/mapping used by
+ * POST /api/tools AND POST /api/tools/import, so a bundle cannot smuggle
+ * provenance/ownership/id through a second code path).
+ */
+function toolInputFrom(args: Record<string, unknown>): ToolInput {
+  for (const key of Object.keys(args)) {
+    if (!CREATE_ARGS.has(key)) throw new ToolBodyError(`unknown field: ${key}`, 400);
+  }
+  const scope = args.scope ?? "global";
+  if (scope !== "global") {
+    throw new ToolBodyError("admin creates global tools; conversation/task scope requires a task token", 400);
+  }
+  const kind = args.kind;
+  if (kind !== "mcp" && kind !== "command" && kind !== "extension") {
+    throw new ToolBodyError("kind must be mcp, command or extension", 400);
+  }
+  const input: ToolInput = { name: args.name as string, kind: kind as ToolKind, description: args.description as string };
+  if (args.input_schema !== undefined) input.input_schema = args.input_schema as object;
+  if (args.required_credentials !== undefined) input.required_credentials = args.required_credentials as string[];
+  if (args.requires_approval !== undefined) input.requires_approval = args.requires_approval as boolean;
+  if (args.approval_timeout_seconds !== undefined) {
+    input.approval_timeout_seconds = args.approval_timeout_seconds as number;
+  }
+  if (kind === "command") {
+    input.command = {
+      argv: args.argv as string[],
+      files: (args.files ?? {}) as Record<string, string>,
+      ...(args.timeout_seconds !== undefined ? { timeout_seconds: args.timeout_seconds as number } : {}),
+    };
+  } else if (kind === "mcp") {
+    input.mcp = {
+      url: args.url as string,
+      ...(args.headers !== undefined ? { headers: args.headers as Record<string, string> } : {}),
+      ...(args.exposure !== undefined ? { exposure: args.exposure as "direct" | "codemode" | "deferred" } : {}),
+      ...(args.timeout_seconds !== undefined ? { timeout: args.timeout_seconds as number } : {}),
+    };
+  } else {
+    if (args.files === undefined) {
+      throw new ToolBodyError("extension tools require files (source modules) and entry", 400);
+    }
+    input.extension = { entry: args.entry as string };
+    input.files = args.files as Record<string, string>;
+  }
+  return input;
+}
+
+/**
+ * Manifest -> flat POST body. `sources` is the version's immutable source tree
+ * read from the registry: extension sources are NOT in the manifest (only
+ * `extension.entry` is), so without it those tools could not be exported.
+ */
+function flattenManifest(manifest: ToolManifest, sources?: Record<string, string>): Record<string, unknown> {
+  const body: Record<string, unknown> = { name: manifest.name, kind: manifest.kind, description: manifest.description };
+  if (manifest.input_schema !== undefined) body.input_schema = manifest.input_schema;
+  if (manifest.required_credentials !== undefined) body.required_credentials = manifest.required_credentials;
+  if (manifest.requires_approval !== undefined) body.requires_approval = manifest.requires_approval;
+  if (manifest.approval_timeout_seconds !== undefined) {
+    body.approval_timeout_seconds = manifest.approval_timeout_seconds;
+  }
+  if (manifest.kind === "command") {
+    body.argv = manifest.command?.argv ?? [];
+    body.files = sources ?? manifest.command?.files ?? {};
+    if (manifest.command?.timeout_seconds !== undefined) body.timeout_seconds = manifest.command.timeout_seconds;
+  } else if (manifest.kind === "mcp") {
+    body.url = manifest.mcp?.url;
+    if (manifest.mcp?.headers !== undefined) body.headers = manifest.mcp.headers;
+    if (manifest.mcp?.exposure !== undefined) body.exposure = manifest.mcp.exposure;
+    if (manifest.mcp?.timeout !== undefined) body.timeout_seconds = manifest.mcp.timeout;
+  } else {
+    body.files = sources ?? manifest.files ?? {};
+    body.entry = manifest.extension?.entry;
+  }
+  return body;
+}
+
+/** Build the bundle for the selected indexes (missing manifests are skipped). */
+function buildBundle(
+  registry: ToolRegistry,
+  collections: CollectionRegistry | undefined,
+  indexes: ToolIndex[],
+): ToolsBundle {
+  const tools: ToolsBundleTool[] = [];
+  for (const index of indexes) {
+    const manifest = registry.get(index.id, index.current_version) ?? registry.get(index.id);
+    if (!manifest) continue;
+    const live = withLiveState(manifest, index);
+    // The immutable source tree (command + extension). Needed because extension
+    // sources are not part of the manifest, and it keeps the bundle portable
+    // without /state access on the importing instance.
+    const sources = registry.sourceFiles(index.id, index.current_version) ?? undefined;
+    tools.push({
+      id: index.id,
+      name: index.name,
+      kind: live.kind,
+      version: index.current_version,
+      scope: index.scope,
+      status: index.status,
+      origin: live.provenance?.origin ?? null,
+      created_at: live.provenance?.created_at ?? null,
+      sha256: live.provenance?.sha256 ?? null,
+      required_credentials: live.required_credentials ?? [],
+      collection:
+        index.collection_id !== undefined
+          ? { id: index.collection_id, name: index.collection_id ? (collections?.get(index.collection_id)?.name ?? null) : null }
+          : null,
+      manifest: live,
+      import: flattenManifest(live, sources),
+    });
+  }
+  return {
+    format: TOOLS_BUNDLE_FORMAT,
+    exported_at: utcnow(),
+    source: { service: "isidore", tool_count: tools.length },
+    tools,
+  };
+}
+
+/**
+ * Human authoring path (POST /api/tools and import): create an ACTIVE GLOBAL
+ * tool at origin "human" and stage its sources under the pseudo "admin" root.
+ * A staging failure rolls the record back, so nothing is left half-created.
+ */
+function createGlobalTool(
+  opts: ToolsApiOptions,
+  input: ToolInput,
+): { index: ToolIndex; manifest: ToolManifest; cachePath: string | null } {
+  const { registry, toolCacheRoot } = opts;
+  let manifest: ToolManifest;
+  try {
+    // validateToolInput(allowExtension:true) runs inside create; provenance
+    // and ownership come from the authenticated admin, never the body.
+    manifest = registry.create(input, { scope: "global", rootId: null, taskId: null, origin: "human" }, { allowExtension: true });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ToolBodyError(message, /already exists|reserved|collides/.test(message) ? 409 : 400);
+  }
+  let cachePath: string | null = null;
+  if (manifest.kind === "command" || manifest.kind === "extension") {
+    const resolved: ResolvedTool[] = [{ manifest, cachePath: null }];
+    try {
+      stageToolCache(registry, toolCacheRoot, "admin", resolved);
+    } catch (error) {
+      registry.remove(manifest.id);
+      removeToolCacheCopies(toolCacheRoot, manifest.id);
+      throw error;
+    }
+    cachePath = resolved[0].cachePath;
+  }
+  return { index: registry.getIndex(manifest.id)!, manifest, cachePath };
+}
+
 export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): void {
   const { registry, toolCacheRoot } = opts;
 
@@ -229,66 +444,18 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return reply.code(400).send({ error: "body must be a JSON object" });
     }
-    const args = body as Record<string, unknown>;
-    for (const key of Object.keys(args)) {
-      if (!CREATE_ARGS.has(key)) return reply.code(400).send({ error: `unknown field: ${key}` });
-    }
-    const scope = args.scope ?? "global";
-    if (scope !== "global") {
-      return reply.code(400).send({ error: "admin creates global tools; conversation/task scope requires a task token" });
-    }
-    const kind = args.kind;
-    if (kind !== "mcp" && kind !== "command" && kind !== "extension") {
-      return reply.code(400).send({ error: "kind must be mcp, command or extension" });
-    }
-    const input: ToolInput = { name: args.name as string, kind: kind as ToolKind, description: args.description as string };
-    if (args.input_schema !== undefined) input.input_schema = args.input_schema as object;
-    if (args.required_credentials !== undefined) input.required_credentials = args.required_credentials as string[];
-    if (args.requires_approval !== undefined) input.requires_approval = args.requires_approval as boolean;
-    if (args.approval_timeout_seconds !== undefined) {
-      input.approval_timeout_seconds = args.approval_timeout_seconds as number;
-    }
-    if (kind === "command") {
-      input.command = {
-        argv: args.argv as string[],
-        files: (args.files ?? {}) as Record<string, string>,
-        ...(args.timeout_seconds !== undefined ? { timeout_seconds: args.timeout_seconds as number } : {}),
-      };
-    } else if (kind === "mcp") {
-      input.mcp = {
-        url: args.url as string,
-        ...(args.headers !== undefined ? { headers: args.headers as Record<string, string> } : {}),
-        ...(args.exposure !== undefined ? { exposure: args.exposure as "direct" | "codemode" | "deferred" } : {}),
-        ...(args.timeout_seconds !== undefined ? { timeout: args.timeout_seconds as number } : {}),
-      };
-    } else {
-      if (args.files === undefined) {
-        return reply.code(400).send({ error: "extension tools require files (source modules) and entry" });
-      }
-      input.extension = { entry: args.entry as string };
-      input.files = args.files as Record<string, string>;
-    }
-    let manifest: ToolManifest;
+    let created: ReturnType<typeof createGlobalTool>;
     try {
-      // validateToolInput(allowExtension:true) runs inside create; provenance
-      // and ownership come from the authenticated admin, never the body.
-      manifest = registry.create(input, { scope: "global", rootId: null, taskId: null, origin: "human" }, { allowExtension: true });
+      created = createGlobalTool(opts, toolInputFrom(body as Record<string, unknown>));
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const status = /already exists|reserved|collides/.test(message) ? 409 : 400;
-      return reply.code(status).send({ error: message });
+      if (error instanceof ToolBodyError) return reply.code(error.status).send({ error: error.message });
+      throw error;
     }
-    // Stage a service-side cache copy for command/extension sources (under a
-    // pseudo "admin" root); every conversation gets its own read-only copy at
-    // spawn via the runner. Workers never read the admin copy.
-    let cachePath: string | null = null;
-    if (manifest.kind === "command" || manifest.kind === "extension") {
-      const resolved: ResolvedTool[] = [{ manifest, cachePath: null }];
-      stageToolCache(registry, toolCacheRoot, "admin", resolved);
-      cachePath = resolved[0].cachePath;
-    }
-    const index = registry.getIndex(manifest.id)!;
-    return reply.code(201).send({ index, manifest: withLiveState(manifest, index), cachePath });
+    return reply.code(201).send({
+      index: created.index,
+      manifest: withLiveState(created.manifest, created.index),
+      cachePath: created.cachePath,
+    });
   });
 
   app.get("/api/tools", async (request, reply) => {
@@ -308,6 +475,119 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
       return { index, manifest: manifest ? withLiveState(manifest, index) : null };
     });
     return { tools };
+  });
+
+  // Export: a self-contained bundle (command/extension sources travel inside
+  // the manifest) that POST /api/tools/import can recreate on another instance
+  // and that the /tools panel downloads. `ids` narrows it to specific tools
+  // (the per-card export button). Credential bindings, collection bindings and
+  // approvals are NOT exported: they are human-owned grants, never tool data.
+  app.get("/api/tools/export", async (request, reply) => {
+    if (!adminOnly(request, reply, opts)) return;
+    const query = request.query as { scope?: string; status?: string; ids?: string };
+    if (query.scope !== undefined && !SCOPES.has(query.scope)) {
+      return reply.code(400).send({ error: "scope must be task, conversation or global" });
+    }
+    if (query.status !== undefined && !STATUSES.has(query.status)) {
+      return reply.code(400).send({ error: "status must be active, disabled or pending_approval" });
+    }
+    const filter: { scope?: ToolScope; status?: ToolStatus } = {};
+    if (query.scope !== undefined) filter.scope = query.scope as ToolScope;
+    if (query.status !== undefined) filter.status = query.status as ToolStatus;
+    const ids = query.ids === undefined ? null : query.ids.split(",").map((id) => id.trim()).filter(Boolean);
+    if (ids !== null && ids.length === 0) return reply.code(400).send({ error: "ids must name at least one tool" });
+    // Resolve ids against ALL tools (not the filtered view) so a scope/status
+    // filter can never turn a real id into a bogus 404.
+    if (ids !== null) {
+      const known = new Set(registry.list().map((index) => index.id));
+      const missing = ids.filter((id) => !known.has(id));
+      if (missing.length > 0) return reply.code(404).send({ error: `unknown tool: ${missing.join(", ")}` });
+    }
+    const wanted = ids === null ? null : new Set(ids);
+    const indexes = registry.list(filter).filter((index) => wanted === null || wanted.has(index.id));
+    return buildBundle(registry, opts.collections, indexes);
+  });
+
+  // Import: recreate tools from a bundle through the SAME human authoring path
+  // as POST /api/tools (active global, origin "human", whitelisted body, no
+  // provenance/ownership/scope from the bundle). Bindings and collections are
+  // intentionally not recreated - they are human grants pinned to the reviewed
+  // version/source, so the importing instance reviews and binds locally.
+  //
+  // `?dry_run=1` validates and reports without writing; `?on_existing=skip`
+  // (default) skips names already present, `fail` records them as failures.
+  app.post("/api/tools/import", { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
+    if (!adminOnly(request, reply, opts)) return;
+    const body = request.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return reply.code(400).send({ error: "body must be an isidore tool bundle object" });
+    }
+    const bundle = body as { format?: unknown; tools?: unknown };
+    if (bundle.format !== TOOLS_BUNDLE_FORMAT) {
+      return reply.code(400).send({ error: `format must be "${TOOLS_BUNDLE_FORMAT}"` });
+    }
+    if (!Array.isArray(bundle.tools)) return reply.code(400).send({ error: "tools must be an array" });
+    const query = request.query as { dry_run?: string; on_existing?: string };
+    const dryRun = query.dry_run === "1" || query.dry_run === "true";
+    const onExisting = query.on_existing ?? "skip";
+    if (onExisting !== "skip" && onExisting !== "fail") {
+      return reply.code(400).send({ error: "on_existing must be skip or fail" });
+    }
+    const existing = new Map(registry.list().map((index) => [index.name, index.id]));
+    const report: ToolsImportReport = {
+      ok: true,
+      format: TOOLS_BUNDLE_FORMAT,
+      dry_run: dryRun,
+      on_existing: onExisting,
+      created: [],
+      planned: [],
+      skipped: [],
+      failed: [],
+    };
+    const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+    for (const [position, raw] of bundle.tools.entries()) {
+      const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+      const rawManifest = entry?.manifest;
+      const fromManifest =
+        rawManifest && typeof rawManifest === "object" && !Array.isArray(rawManifest)
+          ? flattenManifest(rawManifest as ToolManifest)
+          : null;
+      const importBody = entry?.import ?? fromManifest;
+      const name =
+        importBody && typeof importBody === "object" && typeof (importBody as { name?: unknown }).name === "string"
+          ? (importBody as { name: string }).name
+          : `#${position + 1}`;
+      if (!importBody || typeof importBody !== "object" || Array.isArray(importBody)) {
+        report.failed.push({ name, error: "entry has neither an import body nor a manifest" });
+        continue;
+      }
+      let input: ToolInput;
+      try {
+        input = toolInputFrom(importBody as Record<string, unknown>);
+      } catch (error) {
+        report.failed.push({ name, error: messageOf(error) });
+        continue;
+      }
+      const collision = existing.get(input.name);
+      if (collision !== undefined) {
+        if (onExisting === "skip") report.skipped.push({ name: input.name, reason: `already exists as ${collision}` });
+        else report.failed.push({ name: input.name, error: `already exists as ${collision}` });
+        continue;
+      }
+      if (dryRun) {
+        report.planned.push({ name: input.name, kind: input.kind });
+        continue;
+      }
+      try {
+        const created = createGlobalTool(opts, input);
+        report.created.push({ id: created.index.id, name: created.index.name, version: created.index.current_version });
+        existing.set(created.index.name, created.index.id);
+      } catch (error) {
+        report.failed.push({ name: input.name, error: messageOf(error) });
+      }
+    }
+    report.ok = report.failed.length === 0;
+    return report;
   });
 
   app.get("/api/tools/:id", async (request, reply) => {

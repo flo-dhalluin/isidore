@@ -120,6 +120,13 @@
     </label>
   </div>
 
+  <div class="actions transfer">
+    <button class="ghost" id="export-all" title="download every tool as an isidore.tools.bundle/v1 JSON file">export all (JSON)</button>
+    <button class="ghost" id="import-pick" title="import an isidore.tools.bundle/v1 file: new tools become active globals">import bundle…</button>
+    <input type="file" id="import-file" accept=".json,application/json" hidden>
+    <span class="meta" id="transfer-status"></span>
+  </div>
+
   <div class="tools" id="tools"><p class="empty">Loading…</p></div>
 </div>
 
@@ -135,6 +142,61 @@ async function api(path, opts) {
   const res = await fetch(path, Object.assign({headers}, opts));
   if (!res.ok) throw new Error((await res.text()) || res.statusText);
   return res.status === 204 ? null : res.json();
+}
+
+/** Authorization headers for raw fetches (api() jsonifies; downloads stay raw). */
+function authHeaders() {
+  const headers = {};
+  if (TOKEN) headers["Authorization"] = "Bearer " + TOKEN;
+  return headers;
+}
+
+/** Download a bundle: every tool, one tool, or a collection's members. */
+async function exportTools(ids) {
+  const list = Array.isArray(ids) ? ids.filter(Boolean) : [];
+  const qs = list.length ? "?ids=" + encodeURIComponent(list.join(",")) : "";
+  const res = await fetch("/api/tools/export" + qs, {headers: authHeaders()});
+  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  const blob = await res.blob();
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "isidore-tools-" + (list.length === 1 ? list[0] + "-" : "") + stamp + ".json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(a.href);
+}
+
+/**
+ * Import a bundle file: existing names are skipped, new tools become ACTIVE
+ * GLOBALS authored by the human. Credentials, collections and approvals are
+ * never carried in a bundle, so nothing is granted by importing.
+ */
+async function importBundleFile(file) {
+  const status = $("transfer-status");
+  status.textContent = "";
+  let bundle;
+  try {
+    bundle = JSON.parse(await file.text());
+  } catch {
+    status.innerHTML = '<span class="err">not valid JSON</span>';
+    return;
+  }
+  const count = bundle && Array.isArray(bundle.tools) ? bundle.tools.length : 0;
+  if (!count) {
+    status.innerHTML = '<span class="err">bundle has no tools</span>';
+    return;
+  }
+  if (!confirm(`Import ${count} tool(s) from "${file.name}"?\n\nNew tools become ACTIVE GLOBAL tools authored by you. Existing names are skipped. Credentials, collections and approvals are never imported.`)) return;
+  try {
+    const report = await api("/api/tools/import?on_existing=skip", {method: "POST", body: JSON.stringify(bundle)});
+    status.innerHTML = esc(`${report.created.length} created · ${report.skipped.length} skipped · ${report.failed.length} failed`) +
+      (report.failed.length ? ` — <span class="err">${esc(report.failed.map((f) => f.name + ": " + f.error).join("; "))}</span>` : "");
+    refresh(true);
+  } catch (e) {
+    status.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
 }
 
 function fmtTime(iso) {
@@ -437,6 +499,8 @@ function collectionCard(collection, members) {
   }
   if (collection.status === "active") buttons.push(`<button class="ghost" data-act="col-disable" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">disable</button>`);
   if (collection.status === "disabled") buttons.push(`<button class="ghost" data-act="col-enable" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">enable</button>`);
+  const memberIds = (collection.tool_ids || []).join(",");
+  if (memberIds) buttons.push(`<button class="ghost" data-act="col-export" data-id="${esc(collection.id)}" data-tools="${esc(memberIds)}">export</button>`);
   buttons.push(`<button class="danger" data-act="col-delete" data-id="${esc(collection.id)}" data-name="${esc(collection.name)}">delete</button>`);
   const required = Array.isArray(collection.required_credentials) ? collection.required_credentials : [];
   // Self-service repair (issue #42): edit required_credentials/description;
@@ -477,6 +541,7 @@ function toolCard(entry, opts) {
   }
   if (index.status === "active") buttons.push(`<button class="ghost" data-act="disable" data-id="${esc(id)}">disable</button>`);
   if (index.status === "disabled") buttons.push(`<button class="ghost" data-act="enable" data-id="${esc(id)}">enable</button>`);
+  buttons.push(`<button class="ghost" data-act="export" data-id="${esc(id)}" title="download this tool as an isidore.tools.bundle/v1 JSON file">export</button>`);
   buttons.push(`<button class="danger" data-act="delete" data-id="${esc(id)}">delete</button>`);
   const rollback = versions.length ? `
     <select data-version="${esc(id)}" title="rollback target version">
@@ -657,6 +722,13 @@ function render(tools, credentials, collections) {
         refresh(true);
         return;
       }
+      if (act === "export" || act === "col-export") {
+        const ids = b.dataset.tools ? b.dataset.tools.split(",").filter(Boolean) : [id];
+        b.disabled = true;
+        try { await exportTools(ids); } catch (e) { alert(e.message); }
+        b.disabled = false;
+        return;
+      }
       if (act === "delete" && !confirm("Delete this tool, all its versions and every cached copy?")) return;
       b.disabled = true;
       try {
@@ -766,6 +838,16 @@ async function refresh(force) {
     render(tools, credentials, collections);
   } catch (e) { $("tools").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
+
+$("export-all").onclick = async () => {
+  try { await exportTools(); } catch (e) { alert(e.message); }
+};
+$("import-pick").onclick = () => $("import-file").click();
+$("import-file").onchange = async () => {
+  const file = $("import-file").files && $("import-file").files[0];
+  $("import-file").value = "";
+  if (file) await importBundleFile(file);
+};
 
 $("cred-form").onsubmit = async (ev) => {
   ev.preventDefault();
