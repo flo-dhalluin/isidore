@@ -106,7 +106,8 @@
   <span class="spacer"></span>
   <span class="id" id="root"></span>
   <span class="status" id="status"></span>
-  <button class="ghost" id="cancel" hidden>cancel</button>
+  <button class="ghost" id="stop" hidden title="Interrupt the agent gracefully — partial output and session are kept">stop</button>
+  <button class="ghost" id="cancel" hidden title="Force-kill the worker and its whole process tree">cancel</button>
   <button class="danger" id="delete" hidden>delete</button>
 </header>
 
@@ -438,8 +439,12 @@ function render(data) {
   $("status").innerHTML = last ? spinner(last.status) + esc(last.status) : "";
   $("status").className = "status " + (last ? last.status : "");
   const running = data.running;
+  $("stop").hidden = !running || !last || last.status !== "running";
   $("cancel").hidden = !running;
-  if (running && last) $("cancel").dataset.id = last.id;
+  if (running && last) {
+    $("stop").dataset.id = last.id;
+    $("cancel").dataset.id = last.id;
+  }
   $("delete").hidden = running || !data.turns.length;
   $("send").disabled = running;
   $("hint").innerHTML = running
@@ -523,6 +528,15 @@ $("prompt").addEventListener("keydown", (ev) => {
     $("ask").requestSubmit();
   }
 });
+
+$("stop").onclick = async () => {
+  const id = $("stop").dataset.id;
+  if (!id) return;
+  $("stop").disabled = true;
+  try { await api("/api/tasks/" + encodeURIComponent(id) + "/interrupt", {method: "POST"}); } catch (e) { alert(e.message); }
+  await refresh();
+  $("stop").disabled = false;
+};
 
 $("cancel").onclick = async () => {
   const id = $("cancel").dataset.id;

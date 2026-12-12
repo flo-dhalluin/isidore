@@ -67,6 +67,13 @@ export interface RunnerOptions {
    * never holds its slot until the approval timeout.
    */
   approvals?: ApprovalStore | null;
+  /**
+   * Grace period (ms) for a graceful interrupt (issue #36) before falling
+   * back to a hard cancel. The worker traps SIGUSR2 and aborts the agent
+   * loop; a wedged worker (or one without the handler) is killed after this
+   * budget. Defaults to 15s; injectable for tests.
+   */
+  interruptGraceMs?: number;
 }
 
 export interface WorkerImage {
@@ -396,7 +403,11 @@ export class Runner {
   private readonly collections: CollectionRegistry | null;
   private readonly mcpProxyBaseUrl: string | null;
   private readonly approvals: ApprovalStore | null;
+  private readonly interruptGraceMs: number;
   private readonly procs = new Map<string, ChildProcess>();
+  /** Tasks with an interrupt in flight (SIGUSR2 sent, worker settling). */
+  private readonly interrupts = new Set<string>();
+  private readonly interruptTimers = new Map<string, NodeJS.Timeout>();
   private readonly jobs = new Set<Promise<void>>();
   private active = 0;
   private readonly waiting: Array<() => void> = [];
@@ -425,6 +436,7 @@ export class Runner {
     this.collections = options.collections ?? null;
     this.mcpProxyBaseUrl = options.mcpProxyBaseUrl ?? null;
     this.approvals = options.approvals ?? null;
+    this.interruptGraceMs = options.interruptGraceMs ?? 15_000;
     this.sweepToolCacheStaging();
     if (this.unsafeNoSandbox) {
       console.error("======================================================================");
@@ -496,12 +508,56 @@ export class Runner {
     task.finished_at = utcnow();
     this.store.update(task);
     this.notify(task);
+    // A hard cancel supersedes any interrupt in flight.
+    this.clearInterrupt(id);
     // Release a worker blocked in waitForDecision BEFORE killing it: the wait
     // resolves as "cancelled" instead of lingering until the approval timeout.
     this.approvals?.cancelForTask(id, "task cancelled");
     const proc = this.procs.get(id);
     if (proc && proc.exitCode === null && proc.signalCode === null) kill(proc);
     return true;
+  }
+
+  /**
+   * Gracefully stop a RUNNING turn (issue #36): SIGUSR2 makes the worker
+   * abort the agent loop, persist the partial output/session and exit
+   * cleanly (the turn ends "cancelled", exit 0, and the conversation can
+   * continue with a follow-up). Pending approvals are released first so a
+   * worker blocked in waitForDecision settles immediately. A worker that
+   * does not finish within interruptGraceMs is hard-cancelled (whole tree).
+   * Returns false unless the task is running with a live worker — queued
+   * tasks have nothing to interrupt (use cancel).
+   */
+  interrupt(id: string): boolean {
+    const task = this.store.get(id);
+    if (!task || task.status !== "running") return false;
+    const proc = this.procs.get(id);
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return false;
+    this.approvals?.cancelForTask(id, "task interrupted");
+    try {
+      // Signal the worker only (never the group): its tool children are
+      // aborted through the SDK's abort signals, not by stray signals.
+      proc.kill("SIGUSR2");
+    } catch {
+      return false;
+    }
+    this.interrupts.add(id);
+    const previous = this.interruptTimers.get(id);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.interruptTimers.delete(id);
+      if (!isDone(task)) this.cancel(id);
+    }, this.interruptGraceMs);
+    timer.unref();
+    this.interruptTimers.set(id, timer);
+    return true;
+  }
+
+  private clearInterrupt(id: string): void {
+    const timer = this.interruptTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.interruptTimers.delete(id);
+    this.interrupts.delete(id);
   }
 
   async close(): Promise<void> {
@@ -1008,10 +1064,14 @@ export class Runner {
     } finally {
       if (timer) clearTimeout(timer);
       if (approvalWatchdog) clearTimeout(approvalWatchdog);
+      const interruptTimer = this.interruptTimers.get(task.id);
+      if (interruptTimer) clearTimeout(interruptTimer);
+      this.interruptTimers.delete(task.id);
       this.procs.delete(task.id);
       // Any approval still pending for this task can never be consumed now.
       this.approvals?.cancelForTask(task.id, "task finished");
-      this.finalise(task, proc.exitCode, timedOut);
+      this.finalise(task, proc.exitCode, proc.signalCode, timedOut);
+      this.interrupts.delete(task.id);
     }
   }
 
@@ -1081,6 +1141,15 @@ export class Runner {
           const approvalId =
             typeof record.approvalId === "string" && record.approvalId ? record.approvalId : "__default__";
           onApprovalWait?.(phase, approvalId);
+          persist(true);
+          return;
+        }
+        if (kind === "interrupted") {
+          // Additive worker event (issue #36): the agent loop was aborted by
+          // a graceful interrupt. Partial output and the session transcript
+          // are already persisted; the turn ends cancelled, not failed.
+          task.status = "cancelled";
+          task.finished_at = utcnow();
           persist(true);
           return;
         }
@@ -1161,12 +1230,17 @@ export class Runner {
     });
   }
 
-  private finalise(task: Task, exitCode: number | null, timedOut: boolean): void {
+  private finalise(task: Task, exitCode: number | null, signalCode: NodeJS.Signals | null, timedOut: boolean): void {
     this.tokens.revoke(task.id);
     task.exit_code = exitCode;
     if (!task.finished_at) task.finished_at = utcnow();
     if (task.status === "cancelled") {
       // keep
+    } else if (this.interrupts.has(task.id) && (exitCode === 0 || signalCode === "SIGUSR2")) {
+      // Interrupted turn: the worker exited cleanly (or died from SIGUSR2
+      // without a handler — an older worker). Either way the user stopped
+      // it; that is a cancellation, not a failure.
+      task.status = "cancelled";
     } else if (timedOut) {
       task.status = "timeout";
     } else if (exitCode === 0) {

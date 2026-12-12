@@ -1822,3 +1822,156 @@ test("collection credential_defaults supply optional env vars as config and are 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("interrupt stops a running worker gracefully (SIGUSR2 → cancelled, exit 0)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    // A node worker that traps SIGUSR2 like the real worker: it streams some
+    // partial output, then on interrupt emits the additive `interrupted`
+    // event and exits 0 (the agent loop aborted, session persisted).
+    const script = join(dir, "worker.js");
+    writeFileSync(
+      script,
+      [
+        "process.stdin.resume();",
+        "process.on('SIGUSR2', () => {",
+        "  process.stdout.write(JSON.stringify({type:'interrupted'}) + '\\n');",
+        "  process.exit(0);",
+        "});",
+        // Ready marker: streamed only AFTER the handler is installed, so the
+        // test never signals a worker that is still booting.
+        "process.stdout.write(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'partial work'}}) + '\\n');",
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+    );
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: script,
+      workerBin: process.execPath,
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "json",
+      unsafeNoSandbox: true,
+    });
+    try {
+      const task = runner.create("long job");
+      const start = Date.now();
+      while (Date.now() - start < 5000 && !task.output.includes("partial work")) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(task.status, "running");
+      assert.ok(task.output.includes("partial work"), "worker never became ready");
+      assert.ok(runner.interrupt(task.id));
+      await waitDone(store, task.id);
+      assert.equal(task.status, "cancelled");
+      assert.equal(task.exit_code, 0);
+      // The streamed partial output survives the interrupt.
+      assert.ok(task.output.includes("partial work"));
+      // A finished task can no longer be interrupted.
+      assert.equal(runner.interrupt(task.id), false);
+    } finally {
+      await runner.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("interrupt falls back to hard cancel when the worker ignores SIGUSR2", { skip: process.platform !== "linux" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    // A wedged worker: ignores SIGUSR2 and never exits on its own.
+    const script = fakeWorker(dir, "trap '' USR2\nsleep 30\n");
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: script,
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      interruptGraceMs: 300,
+    });
+    try {
+      const task = runner.create("wedged job");
+      const start = Date.now();
+      while (Date.now() - start < 5000 && task.status !== "running") {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(task.status, "running");
+      assert.ok(runner.interrupt(task.id));
+      await waitDone(store, task.id);
+      assert.equal(task.status, "cancelled");
+    } finally {
+      await runner.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("interrupt refuses queued and finished tasks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const quick = fakeWorker(dir, "cat >/dev/null\nprintf 'done\\n'\n");
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: quick,
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+    });
+    try {
+      const finished = runner.create("quick");
+      await waitDone(store, finished.id);
+      assert.equal(finished.status, "succeeded");
+      assert.equal(runner.interrupt(finished.id), false);
+      assert.equal(runner.interrupt("t_nosuchtask"), false);
+
+      // Occupy the only worker slot, then queue a second task: a queued task
+      // has no worker to signal, so interrupt must refuse it (cancel works).
+      const slowScript = join(dir, "slow.sh");
+      writeFileSync(slowScript, "#!/bin/sh\ntrap '' USR2\nsleep 30\n");
+      const slowRunner = new Runner({
+        store,
+        workspaceRoot: join(dir, "ws"),
+        workerScript: slowScript,
+        workerBin: "sh",
+        maxWorkers: 1,
+        timeout: null,
+        model: null,
+        mode: "print",
+        unsafeNoSandbox: true,
+      });
+      try {
+        const slow = slowRunner.create("slow");
+        const start = Date.now();
+        while (Date.now() - start < 5000 && slow.status !== "running") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(slow.status, "running");
+        const queued = slowRunner.create("queued behind slow");
+        assert.equal(queued.status, "queued");
+        assert.equal(slowRunner.interrupt(queued.id), false);
+        assert.ok(slowRunner.cancel(queued.id));
+      } finally {
+        await slowRunner.close();
+      }
+    } finally {
+      await runner.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
