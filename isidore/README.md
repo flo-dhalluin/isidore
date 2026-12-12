@@ -234,8 +234,10 @@ at any recorded immutable version; old versions stay readable forever.
 
 `/tools?token=<TOKEN>` (linked from the main page) lists every tool with
 scope, status, version, provenance and the pending reason, with
-approve/reject/disable/enable/rollback/delete actions. The API behind it is
-**admin-only** — task tokens get 401 on every route:
+approve/reject/disable/enable/rollback/delete actions. It also has
+**export all** / **import bundle** buttons (and a per-tool/card **export**), so a
+tool set can be moved to another instance from the browser. The API behind it
+is **admin-only** — task tokens get 401 on every route:
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -248,6 +250,31 @@ approve/reject/disable/enable/rollback/delete actions. The API behind it is
 | `POST` | `/api/tools/{id}/enable` | disabled → active (never bypasses approval) |
 | `POST` | `/api/tools/{id}/rollback` | `{version}` → any recorded version |
 | `DELETE` | `/api/tools/{id}` | remove records + every cache copy across roots |
+| `GET` | `/api/tools/export?scope=&status=&ids=` | download an `isidore.tools.bundle/v1` bundle (see below) |
+| `POST` | `/api/tools/import?dry_run=1&on_existing=skip\|fail` | recreate tools from a bundle as active global human-authored tools; per-tool report `{created, planned, skipped, failed}` |
+
+#### Bundles
+
+`GET /api/tools/export` returns a self-contained JSON bundle
+(`format: "isidore.tools.bundle/v1"`): each entry carries the immutable
+manifest plus a flat `import` body, with sources inside the bundle itself —
+command sources in `manifest.command.files`, extension sources in
+`import.files` (the manifest only stores `extension.entry`). `?ids=` narrows the
+export to specific tools; `?scope=`/`?status=` filter like `GET /api/tools`.
+
+`POST /api/tools/import` replays that body through the **same** whitelisted human
+authoring path as `POST /api/tools`, so imported tools are `active`, `global`
+and `origin: "human"`, and a bundle can never smuggle `id`, `version`, `scope`,
+ownership or provenance. Names already present are skipped by default
+(`?on_existing=fail` reports them as failures instead) and `?dry_run=1`
+validates and lists `planned` tools without writing anything.
+
+Bindings, collections and approvals are intentionally **not** in a bundle: they
+are human grants pinned to a reviewed version + `source_sha256` (and, for
+collections, a reviewed revision + member snapshot), so the importing instance
+reviews the source, binds its own credentials and re-approves. A bundle may
+therefore still contain sensitive `mcp.headers` values — treat the file like any
+other secret when headers carry tokens.
 
 Deleting a conversation (`DELETE /api/tasks/{id}`) also deletes its scoped
 tools, their cache copies, and its published artifacts.
