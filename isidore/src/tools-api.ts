@@ -387,7 +387,9 @@ function buildBundle(
           ? { id: index.collection_id, name: index.collection_id ? (collections?.get(index.collection_id)?.name ?? null) : null }
           : null,
       manifest: live,
-      import: flattenManifest(live, sources),
+      // Command sources already live in manifest.command.files; only extension
+      // sources need the disk read, so don't duplicate command source bytes.
+      import: flattenManifest(live, live.kind === "extension" ? sources : undefined),
     });
   }
   return {

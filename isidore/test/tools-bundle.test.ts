@@ -180,6 +180,11 @@ test("export is self-contained and excludes human-owned grants; import round-tri
     const byName = new Map(bundle.tools.map((tool: any) => [tool.name, tool]));
     // Sources travel inline, so no /state access is needed on the target.
     assert.equal(byName.get("bundle_cmd").manifest.command.files["run.sh"], "#!/bin/sh\necho hi\n");
+    // Command sources are not duplicated into import.files: the manifest already
+    // carries them, so the bundle stays half the size.
+    assert.equal(byName.get("bundle_cmd").import.files["run.sh"], "#!/bin/sh\necho hi\n");
+    assert.deepEqual(byName.get("bundle_cmd").import.files, byName.get("bundle_cmd").manifest.command.files);
+    assert.equal(Object.keys(byName.get("bundle_cmd").manifest.command.files).length, 1);
     // Extension sources are not in the manifest: export carries them in import.files.
     assert.equal(byName.get("bundle_ext").manifest.files, undefined);
     assert.equal(byName.get("bundle_ext").import.files["lib/helper.ts"], "export const x = 1;\n");
