@@ -287,6 +287,7 @@ test("a task token sees only its own conversation; cross-conversation => 404", a
       ["GET", `/api/tasks/${taskB.id}`, undefined],
       ["GET", `/api/tasks/${taskB.id}/thread`, undefined],
       ["POST", `/api/tasks/${taskB.id}/cancel`, undefined],
+      ["POST", `/api/tasks/${taskB.id}/interrupt`, undefined],
       ["DELETE", `/api/tasks/${taskB.id}`, undefined],
       ["POST", `/api/tasks/${taskB.id}/followup`, { prompt: "x" }],
     ] as const) {
@@ -1189,6 +1190,73 @@ test("credential CRUD, version-pinned binding, stale detection and approval reso
     const unbind = await app.inject({ method: "DELETE", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth });
     assert.equal(unbind.statusCode, 204);
     assert.equal((await app.inject({ method: "GET", url: `/api/tools/${tool.id}/credentials`, headers: adminAuth })).json().binding, null);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("interrupt gracefully stops a running turn; 409 when not running, 401 unauthenticated", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  // A node worker that traps SIGUSR2 like the real worker: emit the
+  // additive `interrupted` event and exit 0, keeping streamed partial output.
+  const script = join(dir, "worker.js");
+  writeFileSync(
+    script,
+    [
+      "process.stdin.resume();",
+      "process.on('SIGUSR2', () => {",
+      "  process.stdout.write(JSON.stringify({type:'interrupted'}) + '\\n');",
+      "  process.exit(0);",
+      "});",
+      // Ready marker: streamed only AFTER the handler is installed, so the
+      // test never signals a worker that is still booting.
+      "process.stdout.write(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'partial work'}}) + '\\n');",
+      "setInterval(() => {}, 1000);",
+    ].join("\n"),
+  );
+  settings.workerScript = script;
+  settings.workerBin = process.execPath;
+  const { app, tokens } = await createApp(settings);
+  try {
+    const created = await app.inject({ method: "POST", url: "/api/tasks", headers: adminAuth, payload: { prompt: "slow" } });
+    const task = created.json();
+    const token = tokens.issue(task);
+    // Wait until it is running AND ready (partial output streamed after the
+    // SIGUSR2 handler was installed).
+    for (let i = 0; i < 250; i++) {
+      const got = await app.inject({ method: "GET", url: `/api/tasks/${task.id}`, headers: adminAuth });
+      if (got.json().status === "running" && got.json().output.includes("partial work")) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // Unauthenticated callers are denied.
+    assert.equal((await app.inject({ method: "POST", url: `/api/tasks/${task.id}/interrupt` })).statusCode, 401);
+    // The conversation's own token can interrupt its running turn.
+    const interrupted = await app.inject({ method: "POST", url: `/api/tasks/${task.id}/interrupt`, headers: bearer(token) });
+    assert.equal(interrupted.statusCode, 200);
+    assert.deepEqual(interrupted.json(), { interrupted: task.id });
+    const done = await waitForTerminal(app, task.id);
+    assert.equal(done.status, "cancelled");
+    assert.equal(done.exit_code, 0);
+    assert.ok(done.output.includes("partial work"));
+    // The conversation survives: a follow-up is accepted after the stop.
+    const followup = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${task.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "continue" },
+    });
+    assert.equal(followup.statusCode, 202);
+    // The fake worker stays alive until stopped; cancel the follow-up so the
+    // test does not hang (acceptance above is the point: the thread lives on).
+    await app.inject({ method: "POST", url: `/api/tasks/${followup.json().id}/cancel`, headers: adminAuth });
+    await waitForTerminal(app, followup.json().id);
+    // Interrupting a finished turn is a 409.
+    const again = await app.inject({ method: "POST", url: `/api/tasks/${task.id}/interrupt`, headers: adminAuth });
+    assert.equal(again.statusCode, 409);
+    // Unknown task is a 404.
+    assert.equal((await app.inject({ method: "POST", url: "/api/tasks/t_nosuchtask/interrupt", headers: adminAuth })).statusCode, 404);
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

@@ -44,7 +44,8 @@ scheduled time (next run, with a relative hint). The model field is a
 dropdown of the built-in whitelist (`src/models.ts`), with the default
 preselected. The list groups follow-ups
 under their root task; clicking a task opens a full-screen conversation page
-where you can read the transcript, cancel a running turn, ask follow-up
+where you can read the transcript, stop (graceful interrupt) or cancel
+(hard kill) a running turn, ask follow-up
 questions, or delete a finished conversation (records **and** workspace). Each
 task shows the tools the agent called (name, arguments and outcome) in a
 collapsible accordion; a spinner marks a queued or running task while it
@@ -70,7 +71,8 @@ REST API:
 | `DELETE` | `/api/tasks/{id}` | delete a finished conversation + workspace + uploads |
 | `GET` | `/api/tasks/{id}/thread` | every turn of a conversation, oldest first |
 | `POST` | `/api/tasks/{id}/followup` | `{prompt, model?, uploads?}` → 202, continues the conversation |
-| `POST` | `/api/tasks/{id}/cancel` | cancel a queued/running task |
+| `POST` | `/api/tasks/{id}/cancel` | cancel a queued/running task (hard kill of the worker tree) |
+| `POST` | `/api/tasks/{id}/interrupt` | gracefully stop a running turn: the worker aborts the agent loop (SIGUSR2), partial output and session are kept, the turn ends `cancelled`; hard-cancel fallback if the worker does not settle |
 | `GET` | `/api/schedules` | proxy to the scheduler |
 | `POST` | `/api/schedules` | `{prompt, at?, every?, model?}` |
 | `DELETE` | `/api/schedules/{id}` | proxy to the scheduler |

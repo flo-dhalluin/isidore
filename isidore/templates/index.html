@@ -315,7 +315,7 @@ function render(tasks) {
         ${imgCount ? `<span class="badge">${imgCount} image${imgCount === 1 ? "" : "s"}</span>` : ""}
         ${fileCount ? `<span class="badge">${fileCount} file${fileCount === 1 ? "" : "s"}</span>` : ""}
         ${t.exit_code !== null && t.exit_code !== undefined ? `<span class="id">exit ${esc(t.exit_code)}</span>` : ""}
-        ${t.done ? `<button class="ghost" data-delete="${esc(root)}">delete</button>` : `<button class="ghost" data-cancel="${esc(t.id)}">cancel</button>`}
+        ${t.done ? `<button class="ghost" data-delete="${esc(root)}">delete</button>` : `${t.status === "running" ? `<button class="ghost" data-stop="${esc(t.id)}" title="Interrupt the agent gracefully — partial output and session are kept">stop</button> ` : ""}<button class="ghost" data-cancel="${esc(t.id)}" title="Force-kill the worker and its whole process tree">cancel</button>`}
       </header>
       <p class="prompt clamp">${esc(t.prompt)}</p>
       ${toolAccordion(root, t.tool_calls)}
@@ -330,6 +330,9 @@ function render(tasks) {
     // Toggling the accordion must not open the task card.
     el.querySelector("summary").onclick = (ev) => ev.stopPropagation();
     el.ontoggle = () => { el.open ? openTools.add(el.dataset.tools) : openTools.delete(el.dataset.tools); };
+  });
+  document.querySelectorAll("[data-stop]").forEach((b) => {
+    b.onclick = async (ev) => { ev.stopPropagation(); b.disabled = true; try { await api("/api/tasks/" + b.dataset.stop + "/interrupt", {method: "POST"}); } catch (e) { alert(e.message); } refresh(); };
   });
   document.querySelectorAll("[data-cancel]").forEach((b) => {
     b.onclick = async (ev) => { ev.stopPropagation(); b.disabled = true; try { await api("/api/tasks/" + b.dataset.cancel + "/cancel", {method: "POST"}); } catch (e) { alert(e.message); } refresh(); };

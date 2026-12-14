@@ -35,6 +35,24 @@ import { configureWorkerHttpDispatcher } from "./http-dispatcher.ts";
 import { createRegistryExtension, type ApprovalWaitEvent, type CredentialWarning } from "./registry-extension.ts";
 import type { ResolvedTool } from "./tools.ts";
 
+/**
+ * Graceful interrupt (issue #36). The runner sends SIGUSR2 to stop the
+ * current turn WITHOUT killing the process: session.abort() settles the
+ * agent loop (partial output and the session transcript are persisted, tool
+ * children are aborted via their signals), then the worker emits an additive
+ * `interrupted` JSONL event and exits 0. The runner marks the turn cancelled.
+ * An interrupt that arrives before the session exists (or before the prompt
+ * starts) skips the prompt entirely; one that arrives after the run already
+ * completed is a no-op (the turn succeeded — too late to stop).
+ */
+let interruptRequested = false;
+let activeSession: { abort(): Promise<void> } | null = null;
+process.on("SIGUSR2", () => {
+  interruptRequested = true;
+  const session = activeSession;
+  if (session) void session.abort().catch(() => undefined);
+});
+
 interface WorkerRequest {
   prompt: string;
   model?: string | null;
@@ -280,8 +298,10 @@ async function main(): Promise<number> {
     sessionManager,
   });
 
+  activeSession = session;
   let unsubscribe: (() => void) | undefined;
   let exitCode = 0;
+  let promptStarted = false;
 
   try {
     const header = session.sessionManager.getHeader();
@@ -292,24 +312,32 @@ async function main(): Promise<number> {
 
     await session.bindExtensions({});
 
-    const images =
-      Array.isArray(request.images) && request.images.length > 0
-        ? request.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }))
-        : undefined;
-    if (images) {
-      const activeModel = session.model ?? model;
-      if (!activeModel || !Array.isArray(activeModel.input) || !activeModel.input.includes("image")) {
-        throw new Error(
-          `Model ${activeModel?.id ?? request.model ?? "(default)"} does not support image inputs`,
-        );
+    if (!interruptRequested) {
+      const images =
+        Array.isArray(request.images) && request.images.length > 0
+          ? request.images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }))
+          : undefined;
+      if (images) {
+        const activeModel = session.model ?? model;
+        if (!activeModel || !Array.isArray(activeModel.input) || !activeModel.input.includes("image")) {
+          throw new Error(
+            `Model ${activeModel?.id ?? request.model ?? "(default)"} does not support image inputs`,
+          );
+        }
       }
-    }
 
-    await session.prompt(request.prompt, images ? { images } : undefined);
+      promptStarted = true;
+      await session.prompt(request.prompt, images ? { images } : undefined);
+    }
 
     const messages = session.state.messages;
     const last = messages[messages.length - 1];
-    if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
+    const aborted = last?.role === "assistant" && last.stopReason === "aborted";
+    if (interruptRequested && (!promptStarted || aborted)) {
+      // Deliberate stop: clean exit, no stderr. The runner turns this event
+      // into status "cancelled" while keeping the streamed partial output.
+      process.stdout.write(`${JSON.stringify({ type: "interrupted" })}\n`);
+    } else if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
       process.stderr.write(`${last.errorMessage || `Request ${last.stopReason}`}\n`);
       exitCode = 1;
     }
@@ -317,6 +345,7 @@ async function main(): Promise<number> {
     process.stderr.write(`${describeError(error)}\n`);
     exitCode = 1;
   } finally {
+    activeSession = null;
     unsubscribe?.();
     try {
       session.dispose();

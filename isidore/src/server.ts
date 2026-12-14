@@ -644,6 +644,19 @@ export async function createApp(
     return reply.code(409).send({ error: `task is already ${task.status}` });
   });
 
+  // Graceful stop (issue #36): abort the agent loop, keep partial output and
+  // the session, end the turn cancelled. Hard kill stays available as cancel.
+  app.post("/api/tasks/:taskId/interrupt", async (request, reply) => {
+    const auth = resolveAuth(request, adminToken, tokens);
+    if (!auth) return deny(reply);
+    const id = (request.params as { taskId: string }).taskId;
+    const task = store.get(id);
+    if (!task) return notFound(reply);
+    if (auth.kind === "task" && rootId(task) !== auth.scope.rootId) return notFound(reply);
+    if (runner.interrupt(id)) return { interrupted: id };
+    return reply.code(409).send({ error: `task is not running (${task.status})` });
+  });
+
   app.get("/api/schedules", async (request, reply) => {
     const auth = resolveAuth(request, adminToken, tokens);
     if (!auth) return deny(reply);
