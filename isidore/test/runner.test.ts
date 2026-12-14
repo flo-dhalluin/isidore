@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CredentialStore } from "../src/credentials.ts";
 import { CollectionRegistry } from "../src/collections.ts";
-import { Runner, buildSandboxArgs, buildWorkerRequest, prepareAgentDir, summariseEvent } from "../src/runner.ts";
+import { Runner, buildSandboxArgs, buildWorkerRequest, prepareAgentDir, summariseEvent, withAttachedFilesNote } from "../src/runner.ts";
 import { TaskStore, createTask } from "../src/store.ts";
 import { TokenRegistry } from "../src/tokens.ts";
 import { ToolRegistry, type ResolvedTool } from "../src/tools.ts";
@@ -1974,4 +1974,18 @@ test("interrupt refuses queued and finished tasks", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("withAttachedFilesNote annotates the prompt with workspace paths", () => {
+  const files = [
+    { id: "u_0123456789ab", name: "data.csv", path: "uploads/data.csv", size: 8, content_type: "text/csv" },
+    { id: "u_abcdef012345", name: "book.xlsx", path: "uploads/book-u_abcdef012345.xlsx", size: 4, content_type: "application/octet-stream" },
+  ];
+  assert.equal(withAttachedFilesNote("do the thing", []), "do the thing");
+  const noted = withAttachedFilesNote("do the thing", files);
+  assert.ok(noted.startsWith("do the thing"));
+  assert.ok(noted.includes("2 files"));
+  assert.ok(noted.includes("- uploads/data.csv (text/csv, 8 bytes)"));
+  assert.ok(noted.includes("- uploads/book-u_abcdef012345.xlsx (application/octet-stream, 4 bytes)"));
+  assert.ok(withAttachedFilesNote("x", [files[0]]).includes("1 file"));
 });

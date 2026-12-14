@@ -8,7 +8,7 @@ import { createTask, isDone, rootId, type Task, type TaskStore, utcnow } from ".
 import { stageToolCache } from "./tool-cache.ts";
 import { TokenRegistry } from "./tokens.ts";
 import { builtinManifests, type ResolvedTool, type ToolManifest, type ToolRegistry } from "./tools.ts";
-import { uploadPath } from "./uploads.ts";
+import { materializeFileUploads, uploadPath, type AttachedFile } from "./uploads.ts";
 import { MAX_EVENT_TEXT } from "./limits.ts";
 
 export interface RunnerOptions {
@@ -79,6 +79,22 @@ export interface RunnerOptions {
 export interface WorkerImage {
   data: string;
   mimeType: string;
+}
+
+/**
+ * Annotate the prompt with the workspace paths of file attachments (kind
+ * "file" uploads). The files themselves are copied into <workspace>/uploads/
+ * by materializeFileUploads BEFORE spawn; this note is how the agent learns
+ * they exist. Only the worker request carries the annotation — task.prompt
+ * (and the UI) keep the user's original text.
+ */
+export function withAttachedFilesNote(prompt: string, files: readonly AttachedFile[]): string {
+  if (files.length === 0) return prompt;
+  const lines = files.map((file) => `- ${file.path} (${file.content_type}, ${file.size} bytes)`);
+  return (
+    `${prompt}\n\n[isidore: the user attached ${files.length} file${files.length === 1 ? "" : "s"} to this message; ` +
+    `${files.length === 1 ? "it is" : "they are"} saved in your working directory:\n${lines.join("\n")}]`
+  );
 }
 
 export interface WorkerRequest {
@@ -917,10 +933,17 @@ export class Runner {
     for (const warning of credentialWarnings) console.error(`isidore: ${warning}`);
     stageToolCache(this.registry, this.toolCacheRoot, rootId(task), resolved, new Set(Object.keys(toolCredentials)));
     const uploads = Array.isArray(task.uploads) ? task.uploads : [];
-    const images: WorkerImage[] = uploads.map((upload) => ({
-      data: readFileSync(uploadPath(this.uploadsRoot, rootId(task), upload.id)).toString("base64"),
-      mimeType: upload.content_type,
-    }));
+    // File attachments (kind "file") are copied into <workspace>/uploads/
+    // service-side, before the sandbox starts; the prompt is annotated with
+    // their paths. Images keep the base64-over-stdin path (never on disk in
+    // the workspace).
+    const attachedFiles = materializeFileUploads(this.uploadsRoot, rootId(task), workspace, uploads);
+    const images: WorkerImage[] = uploads
+      .filter((upload) => upload.kind !== "file")
+      .map((upload) => ({
+        data: readFileSync(uploadPath(this.uploadsRoot, rootId(task), upload.id)).toString("base64"),
+        mimeType: upload.content_type,
+      }));
     // Per-task capability token: minted at spawn, revoked in finalise() — or
     // immediately below if anything before/including spawn throws, so a
     // fail-closed task never leaks a live token into the registry. It travels
@@ -929,7 +952,7 @@ export class Runner {
     const token = this.tokens.issue(task);
     const taskOrigin = task.origin || "web";
     const request = buildWorkerRequest(
-      task,
+      attachedFiles.length > 0 ? { ...task, prompt: withAttachedFilesNote(task.prompt, attachedFiles) } : task,
       this.model,
       this.baseEnv.OPENROUTER_API_KEY ?? null,
       resolved,

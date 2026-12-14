@@ -27,7 +27,13 @@ export interface Artifact {
   created_at: string;
 }
 
-/** An image uploaded by the user as part of a prompt turn. */
+/**
+ * A file uploaded by the user as part of a prompt turn. `kind: "image"`
+ * (the default, also for legacy records without the field) is a vision
+ * upload shipped to the model as base64; `kind: "file"` is an arbitrary
+ * workspace attachment (CSV, Excel, office document, ...) the runner copies
+ * into `<workspace>/uploads/` before the worker starts.
+ */
 export interface Upload {
   /** "u_"+12hex; also the filename in the service-only upload store. */
   id: string;
@@ -36,6 +42,8 @@ export interface Upload {
   size: number;
   content_type: string;
   created_at: string;
+  /** Absent on legacy image records; treat undefined as "image". */
+  kind?: "image" | "file";
 }
 
 export const TERMINAL_STATUSES: ReadonlySet<Status> = new Set([
@@ -73,7 +81,7 @@ export interface Task {
   tool_calls: ToolCall[];
   /** Files published with the files MCP (send_file), newest last. */
   artifacts: Artifact[];
-  /** Images uploaded by the user for this turn, newest last. */
+  /** Images and workspace files uploaded by the user for this turn, newest last. */
   uploads: Upload[];
   /**
    * Loud, non-fatal service warnings surfaced on the task (Phase 1):

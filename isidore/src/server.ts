@@ -9,7 +9,7 @@ import { registerApprovalsApi } from "./approvals-api.ts";
 import { registerApprovalsMcp } from "./approvals-mcp.ts";
 import { CollectionRegistry } from "./collections.ts";
 import { CredentialStore } from "./credentials.ts";
-import { MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
+import { MAX_FILE_BYTES, MAX_FILES_PER_TURN, MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
 import { ModelCapabilities } from "./model-capabilities.ts";
 import { Runner } from "./runner.ts";
 import { SchedulerClient } from "./scheduler.ts";
@@ -27,9 +27,10 @@ import { registerMcpProxy } from "./mcp-proxy.ts";
 import {
   ALLOWED_IMAGE_MIMES,
   UploadError,
-  adoptUploads,
+  adoptUploadBatches,
   isValidUploadId,
   removeConversationUploads,
+  stageFileUpload,
   stageUpload,
   sweepUploadStaging,
   uploadPath,
@@ -41,11 +42,11 @@ function notFound(reply: FastifyReply): void {
   reply.code(404).send({ error: "not found" });
 }
 
-function parseUploadIds(raw: unknown): string[] {
+function parseUploadIds(raw: unknown, maxCount = MAX_UPLOADS_PER_TURN, label = "images"): string[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new UploadError(400, "uploads must be an array of upload ids");
-  if (raw.length > MAX_UPLOADS_PER_TURN) {
-    throw new UploadError(400, `too many images (max ${MAX_UPLOADS_PER_TURN} per turn)`);
+  if (raw.length > maxCount) {
+    throw new UploadError(400, `too many ${label} (max ${maxCount} per turn)`);
   }
   const ids: string[] = [];
   for (const item of raw) {
@@ -319,6 +320,45 @@ export async function createApp(
     },
   );
 
+  // Binary file attachment upload (admin-only): ANY non-empty content up to
+  // MAX_FILE_BYTES, staged like images but adopted with kind "file" and copied
+  // into the task's workspace at spawn. Encapsulated so the catch-all buffer
+  // parser (curl users send text/csv, application/vnd..., or no type at all)
+  // applies to this route only; the rest of the API keeps its strict parsers.
+  await app.register(async (scope) => {
+    scope.addContentTypeParser("*", { parseAs: "buffer" }, (_request, body, done) => {
+      done(null, body);
+    });
+    scope.post(
+      "/api/files",
+      {
+        bodyLimit: MAX_FILE_BYTES,
+        onRequest: async (request, reply) => {
+          const auth = resolveAuth(request, adminToken, tokens);
+          if (auth?.kind !== "admin") {
+            deny(reply);
+            return reply;
+          }
+        },
+      },
+      async (request, reply) => {
+        if (!Buffer.isBuffer(request.body)) {
+          return reply.code(400).send({ error: "expected a binary file body" });
+        }
+        const query = request.query as { name?: string; type?: string };
+        try {
+          const upload = stageFileUpload(uploadsRoot, request.body, query.name, query.type);
+          return reply.code(201).send(upload);
+        } catch (error) {
+          if (error instanceof UploadError) {
+            return reply.code(error.status).send({ error: error.message });
+          }
+          throw error;
+        }
+      },
+    );
+  });
+
   app.get("/api/tasks", async (request, reply) => {
     const auth = resolveAuth(request, adminToken, tokens);
     if (!auth) return deny(reply);
@@ -344,8 +384,13 @@ export async function createApp(
       return reply.code(400).send({ error: `model not allowed: ${model}` });
     }
     let uploadIds: string[];
+    let fileIds: string[];
     try {
       uploadIds = parseUploadIds(body.uploads);
+      fileIds = parseUploadIds(body.files, MAX_FILES_PER_TURN, "files");
+      if (fileIds.some((id) => uploadIds.includes(id))) {
+        throw new UploadError(400, "duplicate upload id");
+      }
     } catch (error) {
       if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
       throw error;
@@ -365,10 +410,18 @@ export async function createApp(
       // A task can only spawn a follow-up turn of its own conversation; body
       // origin/schedule_id/parent fields are ignored.
       let uploads: Upload[] = [];
-      if (uploadIds.length > 0) {
+      if (uploadIds.length > 0 || fileIds.length > 0) {
         const existing = store.thread(auth.scope.rootId).flatMap((t) => (Array.isArray(t.uploads) ? t.uploads : []));
         try {
-          uploads = adoptUploads(uploadsRoot, auth.scope.rootId, uploadIds, existing);
+          uploads = adoptUploadBatches(
+            uploadsRoot,
+            auth.scope.rootId,
+            [
+              { ids: uploadIds, maxCount: MAX_UPLOADS_PER_TURN, kind: "image" },
+              { ids: fileIds, maxCount: MAX_FILES_PER_TURN, kind: "file" },
+            ],
+            existing,
+          );
         } catch (error) {
           if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
           throw error;
@@ -396,9 +449,12 @@ export async function createApp(
     }
     const taskId = newId();
     let uploads: Upload[] = [];
-    if (uploadIds.length > 0) {
+    if (uploadIds.length > 0 || fileIds.length > 0) {
       try {
-        uploads = adoptUploads(uploadsRoot, taskId, uploadIds);
+        uploads = adoptUploadBatches(uploadsRoot, taskId, [
+          { ids: uploadIds, maxCount: MAX_UPLOADS_PER_TURN, kind: "image" },
+          { ids: fileIds, maxCount: MAX_FILES_PER_TURN, kind: "file" },
+        ]);
       } catch (error) {
         if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
         throw error;
@@ -456,8 +512,9 @@ export async function createApp(
       .send(createReadStream(path));
   });
 
-  // Serve one user-uploaded image for a task turn. Auth and headers mirror the
-  // artifact route (conversation-scoped, nosniff, attachment, private cache).
+  // Serve one user-uploaded image or file attachment for a task turn. Auth and
+  // headers mirror the artifact route (conversation-scoped, nosniff,
+  // attachment, private cache).
   app.get("/api/tasks/:taskId/uploads/:uploadId", async (request, reply) => {
     const auth = resolveAuth(request, adminToken, tokens);
     if (!auth) return deny(reply);
@@ -598,26 +655,41 @@ export async function createApp(
     }
     const chosenModel = model ? String(model) : null;
     let uploadIds: string[];
+    let fileIds: string[];
     try {
       uploadIds = parseUploadIds(body.uploads);
+      fileIds = parseUploadIds(body.files, MAX_FILES_PER_TURN, "files");
+      if (fileIds.some((id) => uploadIds.includes(id))) {
+        throw new UploadError(400, "duplicate upload id");
+      }
     } catch (error) {
       if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
       throw error;
     }
     let uploads: Upload[] = [];
-    if (uploadIds.length > 0) {
-      await capabilities.ensureFresh();
-      const effectiveModel = chosenModel ?? settings.model;
-      const vision = capabilities.supportsVision(effectiveModel);
-      if (vision === false) {
-        return reply.code(400).send({ error: `model does not support image inputs: ${effectiveModel}` });
-      }
-      if (vision === null) {
-        return reply.code(503).send({ error: "model vision capabilities unavailable; cannot verify vision support" });
+    if (uploadIds.length > 0 || fileIds.length > 0) {
+      if (uploadIds.length > 0) {
+        await capabilities.ensureFresh();
+        const effectiveModel = chosenModel ?? settings.model;
+        const vision = capabilities.supportsVision(effectiveModel);
+        if (vision === false) {
+          return reply.code(400).send({ error: `model does not support image inputs: ${effectiveModel}` });
+        }
+        if (vision === null) {
+          return reply.code(503).send({ error: "model vision capabilities unavailable; cannot verify vision support" });
+        }
       }
       const existing = store.thread(rootId(parent)).flatMap((t) => (Array.isArray(t.uploads) ? t.uploads : []));
       try {
-        uploads = adoptUploads(uploadsRoot, rootId(parent), uploadIds, existing);
+        uploads = adoptUploadBatches(
+          uploadsRoot,
+          rootId(parent),
+          [
+            { ids: uploadIds, maxCount: MAX_UPLOADS_PER_TURN, kind: "image" },
+            { ids: fileIds, maxCount: MAX_FILES_PER_TURN, kind: "file" },
+          ],
+          existing,
+        );
       } catch (error) {
         if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
         throw error;

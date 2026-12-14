@@ -63,14 +63,15 @@ REST API:
 | `GET` | `/api/info` | feature flags (scheduler, telegram, model, model whitelist, `vision_models`) |
 | `GET` | `/api/auth/whoami` | caller identity: `{admin:true}` or `{task_id, root_id, origin}` |
 | `POST` | `/api/uploads?name=` | upload a binary image (PNG/JPEG/GIF/WebP, ≤8 MiB, admin-only) → 201 |
+| `POST` | `/api/files?name=&type=` | upload any file as a workspace attachment (≤50 MB, admin-only) → 201 |
 | `GET` | `/api/tasks?limit=50&status=running` | list tasks |
-| `POST` | `/api/tasks` | `{prompt, model?, uploads?, origin?, schedule_id?}` → 202 (model must be whitelisted; vision-gated when `uploads` present) |
+| `POST` | `/api/tasks` | `{prompt, model?, uploads?, files?, origin?, schedule_id?}` → 202 (model must be whitelisted; vision-gated when `uploads` present; `files` are workspace attachments, no vision gating) |
 | `GET` | `/api/tasks/{id}` | one task, including output |
 | `GET` | `/api/tasks/{id}/artifacts/{artifactId}` | download a file published with `send_file` |
-| `GET` | `/api/tasks/{id}/uploads/{uploadId}` | download a user-uploaded image attached to a turn |
+| `GET` | `/api/tasks/{id}/uploads/{uploadId}` | download a user-uploaded image or file attachment of a turn |
 | `DELETE` | `/api/tasks/{id}` | delete a finished conversation + workspace + uploads |
 | `GET` | `/api/tasks/{id}/thread` | every turn of a conversation, oldest first |
-| `POST` | `/api/tasks/{id}/followup` | `{prompt, model?, uploads?}` → 202, continues the conversation |
+| `POST` | `/api/tasks/{id}/followup` | `{prompt, model?, uploads?, files?}` → 202, continues the conversation |
 | `POST` | `/api/tasks/{id}/cancel` | cancel a queued/running task (hard kill of the worker tree) |
 | `POST` | `/api/tasks/{id}/interrupt` | gracefully stop a running turn: the worker aborts the agent loop (SIGUSR2), partial output and session are kept, the turn ends `cancelled`; hard-cancel fallback if the worker does not settle |
 | `GET` | `/api/schedules` | proxy to the scheduler |
@@ -212,6 +213,43 @@ Caveats:
   session JSONL and does not rewrite history; switching a conversation with
   image history to a text-only model may fail at the provider (the UI warns).
 - Schedules stay text-only (`POST /api/tasks` from the scheduler is unchanged).
+
+### File attachments
+
+Users can attach ANY file (CSV/Excel data, office documents, PDFs, archives,
+...) to a turn from the web UI ("Attach file" button, or drag-and-drop onto
+the prompt) or the JSON API. Files are workspace data for the agent, not
+model input — no vision-capable model is required.
+
+1. `POST /api/files?name=<filename>&type=<mime>` (admin-only, binary body,
+   per-route `bodyLimit` of 50 MB) accepts any non-empty content and stages it
+   in `<stateDir>/uploads/_staging/<uploadId>` with `kind: "file"` (same 1 h
+   staging TTL and sweep as images). The route accepts any `Content-Type`;
+   `type` is a display/download hint only (well-formed values are kept,
+   anything else becomes `application/octet-stream`). Filenames are sanitized
+   to a single path component.
+2. `POST /api/tasks` and `POST /api/tasks/{id}/followup` accept
+   `files: string[]` (up to **8 files per turn**, alongside up to 4 images in
+   `uploads`). Adoption is atomic across both lists and kind-checked: an
+   image id in `files` (or a file id in `uploads`) is refused with `400`.
+   Adopted files live in `<stateDir>/uploads/<root>/<uploadId>`, service-only.
+3. At spawn the runner copies each file attachment into
+   `<workspace>/uploads/<name>` BEFORE the worker starts and annotates the
+   worker prompt with the workspace-relative paths, sizes and types — the
+   agent then reads/reworks them with its normal tools (and can publish
+   results with `send_file`). A name collision with a different file inserts
+   the upload id before the extension; a small manifest
+   (`<workspace>/uploads/.manifest.json`) makes follow-ups idempotent, so
+   re-referencing an attachment never clobbers the agent's edits. The upload
+   store itself is never Landlock-allow-listed; only the workspace copies are
+   visible to the task.
+4. Attachments render as download chips in the "you" section of the task
+   view, served from the same `GET /api/tasks/{id}/uploads/{uploadId}` route
+   as images (`nosniff` + attachment headers, conversation-scoped auth).
+   Deleting a conversation removes its attachments with its uploads.
+
+Telegram document attachments are not supported yet (photos/image documents
+keep the vision path); use the web UI or the API for data files.
 
 ### Promotion (human-gated)
 

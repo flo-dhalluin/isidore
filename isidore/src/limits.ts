@@ -42,3 +42,9 @@ export const MAX_UPLOADS_PER_TURN = 4;
 
 /** Staged uploads older than this are swept on startup / staging sweeps. */
 export const UPLOAD_STAGING_TTL_MS = 60 * 60 * 1000;
+
+/** Maximum size of one attached workspace file in bytes (raw binary). */
+export const MAX_FILE_BYTES = 50 * 1024 * 1024;
+
+/** Maximum workspace files attached to a single task turn. */
+export const MAX_FILES_PER_TURN = 8;
