@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server.ts";
 import { TOKEN_COOKIE } from "../src/auth.ts";
 import { tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, type Settings } from "../src/config.ts";
-import { MAX_UPLOAD_BYTES } from "../src/limits.ts";
+import { MAX_FILE_BYTES, MAX_UPLOAD_BYTES } from "../src/limits.ts";
 import { ModelCapabilities } from "../src/model-capabilities.ts";
 import { DEFAULT_MODEL, MODEL_WHITELIST } from "../src/models.ts";
 import { TaskStore, createTask, utcnow } from "../src/store.ts";
@@ -1257,6 +1257,197 @@ test("interrupt gracefully stops a running turn; 409 when not running, 401 unaut
     assert.equal(again.statusCode, 409);
     // Unknown task is a 404.
     assert.equal((await app.inject({ method: "POST", url: "/api/tasks/t_nosuchtask/interrupt", headers: adminAuth })).statusCode, 404);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("file attachments: staging, workspace copy, no vision gating, reuse, scoping, delete cleanup", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  writeFileSync(settings.workerScript, "#!/bin/sh\ncat > request.json\nprintf 'ok\\n'\n");
+  // Capabilities are NEVER fetched successfully: file attachments must not
+  // consult vision gating at all (they are workspace data, not model input).
+  const caps = mockedCapabilities("fail");
+  const { app, tokens } = await createApp(settings, { capabilities: caps });
+  const CSV = Buffer.from("a,b\n1,2\n");
+  const octet = { "content-type": "application/octet-stream" };
+  try {
+    // 1. Upload auth: no token => 401; task token => 401 (admin-only).
+    assert.equal(
+      (await app.inject({ method: "POST", url: "/api/files", headers: octet, payload: CSV })).statusCode,
+      401,
+    );
+    const dummy = await makeTask(app, "seed");
+    const taskToken = tokens.issue(dummy);
+    assert.equal(
+      (await app.inject({ method: "POST", url: "/api/files", headers: { ...bearer(taskToken), ...octet }, payload: CSV }))
+        .statusCode,
+      401,
+    );
+
+    // 2. Empty => 400; oversize => 413.
+    assert.equal(
+      (await app.inject({ method: "POST", url: "/api/files", headers: { ...adminAuth, ...octet }, payload: Buffer.alloc(0) }))
+        .statusCode,
+      400,
+    );
+    assert.equal(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/files",
+          headers: { ...adminAuth, ...octet },
+          payload: Buffer.alloc(MAX_FILE_BYTES + 1),
+        })
+      ).statusCode,
+      413,
+    );
+
+    // 3. Stage a CSV (declared type via query) and an xlsx-like binary with its
+    //    own Content-Type (the route accepts any content type).
+    const upRes = await app.inject({
+      method: "POST",
+      url: "/api/files?name=data.csv&type=text/csv",
+      headers: { ...adminAuth, ...octet },
+      payload: CSV,
+    });
+    assert.equal(upRes.statusCode, 201);
+    const upload = upRes.json();
+    assert.match(upload.id, /^u_[0-9a-f]{12}$/);
+    assert.equal(upload.kind, "file");
+    assert.equal(upload.name, "data.csv");
+    assert.equal(upload.content_type, "text/csv");
+    assert.ok(existsSync(join(uploadStagingDir(uploadsDir(settings)), upload.id)));
+
+    const binRes = await app.inject({
+      method: "POST",
+      url: "/api/files?name=book.xlsx",
+      headers: { ...adminAuth, "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+      payload: Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+    });
+    assert.equal(binRes.statusCode, 201);
+
+    // 4. Spawn with files despite unavailable vision capabilities => 202.
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "rework this data", files: [upload.id] },
+    });
+    assert.equal(created.statusCode, 202);
+    const task = await waitForTerminal(app, created.json().id);
+    assert.equal(task.status, "succeeded");
+    assert.equal(task.uploads.length, 1);
+    assert.equal(task.uploads[0].kind, "file");
+    assert.ok(!existsSync(join(uploadStagingDir(uploadsDir(settings)), upload.id)));
+    assert.ok(existsSync(uploadPath(uploadsDir(settings), task.id, upload.id)));
+
+    // 5. The file was copied into the workspace and the prompt annotated;
+    //    nothing travels as a model image.
+    assert.deepEqual(readFileSync(join(task.workspace, "uploads", "data.csv")), CSV);
+    const req = JSON.parse(readFileSync(join(task.workspace, "request.json"), "utf8"));
+    assert.ok(!("images" in req));
+    assert.ok(req.prompt.startsWith("rework this data"));
+    assert.ok(req.prompt.includes("uploads/data.csv"));
+    assert.ok(req.prompt.includes("text/csv"));
+
+    // 6. Serving route: auth, headers, conversation scoping.
+    assert.equal(
+      (await app.inject({ method: "GET", url: `/api/tasks/${task.id}/uploads/${upload.id}` })).statusCode,
+      401,
+    );
+    assert.equal(
+      (await app.inject({ method: "GET", url: `/api/tasks/${task.id}/uploads/${upload.id}`, headers: bearer(taskToken) }))
+        .statusCode,
+      404,
+    );
+    const served = await app.inject({
+      method: "GET",
+      url: `/api/tasks/${task.id}/uploads/${upload.id}`,
+      headers: adminAuth,
+    });
+    assert.equal(served.statusCode, 200);
+    assert.equal(served.headers["content-type"], "text/csv");
+    assert.equal(served.headers["x-content-type-options"], "nosniff");
+    assert.match(String(served.headers["content-disposition"]), /^attachment;/);
+    assert.deepEqual(served.rawPayload, CSV);
+
+    // 7. Followup reusing the same attachment: no duplicate workspace copy.
+    const reuse = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${task.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "now summarize it", files: [upload.id] },
+    });
+    assert.equal(reuse.statusCode, 202);
+    const reuseTask = await waitForTerminal(app, reuse.json().id);
+    assert.equal(reuseTask.status, "succeeded");
+    assert.deepEqual(readdirSync(join(task.workspace, "uploads")).sort(), [".manifest.json", "data.csv"]);
+
+    // 8. A NEW attachment with the same name gets a suffixed workspace path.
+    const upRes2 = await app.inject({
+      method: "POST",
+      url: "/api/files?name=data.csv&type=text/csv",
+      headers: { ...adminAuth, ...octet },
+      payload: Buffer.from("c,d\n3,4\n"),
+    });
+    const upload2 = upRes2.json();
+    const second = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${task.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "compare", files: [upload2.id] },
+    });
+    assert.equal(second.statusCode, 202);
+    const secondTask = await waitForTerminal(app, second.json().id);
+    assert.equal(secondTask.status, "succeeded");
+    assert.ok(existsSync(join(task.workspace, "uploads", `data-${upload2.id}.csv`)));
+    const req2 = JSON.parse(readFileSync(join(task.workspace, "request.json"), "utf8"));
+    assert.ok(req2.prompt.includes(`uploads/data-${upload2.id}.csv`));
+
+    // 9. Kind mismatches and duplicates are refused.
+    const imgRes = await app.inject({
+      method: "POST",
+      url: "/api/uploads?name=cat.png",
+      headers: { ...adminAuth, "content-type": "image/png" },
+      payload: PNG_BYTES,
+    });
+    const image = imgRes.json();
+    const kindMismatch = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${task.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "nope", files: [image.id] },
+    });
+    assert.equal(kindMismatch.statusCode, 400);
+    const dup = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${task.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "nope", uploads: [upload.id], files: [upload.id] },
+    });
+    assert.equal(dup.statusCode, 400);
+    const tooMany = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "nope", files: Array.from({ length: 9 }, () => upload.id) },
+    });
+    assert.equal(tooMany.statusCode, 400);
+
+    // 10. Cross-conversation reuse refused; delete cascades the upload store.
+    const cross = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${dummy.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "steal", files: [upload.id] },
+    });
+    assert.equal(cross.statusCode, 400);
+    const del = await app.inject({ method: "DELETE", url: `/api/tasks/${task.id}`, headers: adminAuth });
+    assert.equal(del.statusCode, 204);
+    assert.ok(!existsSync(join(uploadsDir(settings), task.id)));
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

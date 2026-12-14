@@ -1,15 +1,20 @@
 /**
- * Service-only store for user-uploaded images ("uploads").
+ * Service-only store for user-uploaded images and workspace files ("uploads").
  *
  * Mirrors src/artifacts.ts:
  *   <uploadsRoot>/_staging/<uploadId>        staged binary (pre-task)
  *   <uploadsRoot>/_staging/<uploadId>.json   staged Upload metadata
- *   <uploadsRoot>/<rootId>/<uploadId>        adopted immutable image per conversation
+ *   <uploadsRoot>/<rootId>/<uploadId>        adopted immutable upload per conversation
  *
- * Landlock never allow-lists <uploadsRoot>. The runner reads adopted files and
- * passes them to the worker as base64 over stdin (WorkerRequest.images).
+ * Landlock never allow-lists <uploadsRoot>. For images (kind "image", the
+ * default) the runner reads adopted files and passes them to the worker as
+ * base64 over stdin (WorkerRequest.images). For arbitrary file attachments
+ * (kind "file") the runner COPIES them into <workspace>/uploads/ before the
+ * worker starts (materializeFileUploads) and annotates the prompt with the
+ * workspace-relative paths.
  */
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -20,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN, UPLOAD_STAGING_TTL_MS } from "./limits.ts";
+import { MAX_FILE_BYTES, MAX_FILES_PER_TURN, MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN, UPLOAD_STAGING_TTL_MS } from "./limits.ts";
 import { newId, utcnow, type Upload } from "./store.ts";
 
 export const ALLOWED_IMAGE_MIMES = [
@@ -101,11 +106,33 @@ export function sniffImageMime(buffer: Buffer): AllowedImageMime | null {
 }
 
 export function sanitizeUploadName(raw: string | undefined, mime: AllowedImageMime): string {
+  return cleanBaseName(raw) || `image.${MIME_EXT[mime]}`;
+}
+
+/** Sanitized filename for an arbitrary workspace attachment (no MIME fallback). */
+export function sanitizeFileName(raw: string | undefined): string {
+  return cleanBaseName(raw) || "file";
+}
+
+function cleanBaseName(raw: string | undefined): string {
   const base = String(raw ?? "").replace(/\\/g, "/").split("/").pop() ?? "";
   const cleaned = base.replace(/[\u0000-\u001f\u007f"\\]/g, "_").trim();
   const safe = cleaned === "." || cleaned === ".." ? "" : cleaned;
-  if (safe) return safe.slice(0, 200);
-  return `image.${MIME_EXT[mime]}`;
+  return safe.slice(0, 200);
+}
+
+/**
+ * Declared content types are never sniffed for arbitrary files (there is no
+ * universal magic). Keep a well-formed token/token value for display and the
+ * download route (always nosniff + attachment); anything else falls back to
+ * application/octet-stream.
+ */
+function safeContentType(raw: string | undefined): string {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value.length <= 100 && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(value)) {
+    return value;
+  }
+  return "application/octet-stream";
 }
 
 export const uploadStagingDir = (uploadsRoot: string): string => join(uploadsRoot, "_staging");
@@ -132,8 +159,43 @@ export function stageUpload(uploadsRoot: string, buffer: Buffer, name?: string):
     size: buffer.byteLength,
     content_type: contentType,
     created_at: utcnow(),
+    kind: "image",
   };
+  writeStagedUpload(uploadsRoot, upload, buffer);
+  return upload;
+}
 
+/**
+ * Stage one arbitrary file attachment (CSV, Excel, office document, archive,
+ * ...) in <uploadsRoot>/_staging/. Any non-empty content is accepted — the
+ * file is data for the agent's workspace, never model input, and the download
+ * route serves it with nosniff + attachment headers.
+ */
+export function stageFileUpload(
+  uploadsRoot: string,
+  buffer: Buffer,
+  name?: string,
+  contentType?: string,
+): Upload {
+  if (buffer.byteLength === 0) {
+    throw new UploadError(400, "empty file upload");
+  }
+  if (buffer.byteLength > MAX_FILE_BYTES) {
+    throw new UploadError(413, `file exceeds ${MAX_FILE_BYTES} byte limit`);
+  }
+  const upload: Upload = {
+    id: newId("u"),
+    name: sanitizeFileName(name),
+    size: buffer.byteLength,
+    content_type: safeContentType(contentType),
+    created_at: utcnow(),
+    kind: "file",
+  };
+  writeStagedUpload(uploadsRoot, upload, buffer);
+  return upload;
+}
+
+function writeStagedUpload(uploadsRoot: string, upload: Upload, buffer: Buffer): void {
   const staging = uploadStagingDir(uploadsRoot);
   mkdirSync(staging, { recursive: true, mode: 0o700 });
 
@@ -153,8 +215,6 @@ export function stageUpload(uploadsRoot: string, buffer: Buffer, name?: string):
     rmSync(metaPath, { force: true });
     throw error;
   }
-
-  return upload;
 }
 
 /** Delete one staged upload (used to roll back on failed multi-image batch). */
@@ -168,59 +228,99 @@ export function removeStagedUpload(uploadsRoot: string, uploadId: string): void 
 /**
  * Move staged uploads into <uploadsRoot>/<root>/ (or reuse uploads already in
  * the same conversation when `existingInConversation` is passed for followups).
- * Validates ALL ids before moving any file.
+ * Validates ALL ids before moving any file. `maxCount` and `expectedKind`
+ * scope the batch: image turns allow MAX_UPLOADS_PER_TURN images, file turns
+ * MAX_FILES_PER_TURN files; a mismatched kind is refused (legacy records
+ * without a kind count as images).
  */
 export function adoptUploads(
   uploadsRoot: string,
   root: string,
   ids: readonly string[],
   existingInConversation: readonly Upload[] = [],
+  maxCount: number = MAX_UPLOADS_PER_TURN,
+  expectedKind: "image" | "file" = "image",
 ): Upload[] {
-  if (ids.length > MAX_UPLOADS_PER_TURN) {
-    throw new UploadError(400, `too many images (max ${MAX_UPLOADS_PER_TURN} per turn)`);
-  }
-  if (new Set(ids).size !== ids.length) {
-    throw new UploadError(400, "duplicate upload id");
-  }
-  if (ids.length === 0) return [];
+  return adoptUploadBatches(
+    uploadsRoot,
+    root,
+    [{ ids, maxCount, kind: expectedKind }],
+    existingInConversation,
+  );
+}
 
+/** One kind-scoped batch of upload ids to adopt in a single atomic move. */
+export interface AdoptBatch {
+  ids: readonly string[];
+  maxCount: number;
+  kind: "image" | "file";
+}
+
+/**
+ * Adopt several kind-scoped batches (images + file attachments of one turn)
+ * atomically: EVERY id of EVERY batch is validated before any file moves, so
+ * a bad file id never leaves half-adopted images behind.
+ */
+export function adoptUploadBatches(
+  uploadsRoot: string,
+  root: string,
+  batches: readonly AdoptBatch[],
+  existingInConversation: readonly Upload[] = [],
+): Upload[] {
   const staging = uploadStagingDir(uploadsRoot);
   const existingMap = new Map(existingInConversation.map((u) => [u.id, u]));
-
+  const seen = new Set<string>();
   const plan: Array<
     | { kind: "staged"; upload: Upload; dataPath: string; metaPath: string }
     | { kind: "existing"; upload: Upload }
   > = [];
 
-  for (const id of ids) {
-    if (!isValidUploadId(id)) {
-      throw new UploadError(400, `invalid upload id: ${id}`);
+  for (const batch of batches) {
+    const { ids, maxCount, kind: expectedKind } = batch;
+    if (ids.length > maxCount) {
+      throw new UploadError(400, `too many ${expectedKind === "file" ? "files" : "images"} (max ${maxCount} per turn)`);
     }
-    const dataPath = join(staging, id);
-    const metaPath = join(staging, `${id}.json`);
-    if (existsSync(dataPath) && existsSync(metaPath)) {
-      let parsed: Upload;
-      try {
-        parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Upload;
-      } catch {
-        throw new UploadError(400, `corrupt staged upload metadata: ${id}`);
+    for (const id of ids) {
+      if (!isValidUploadId(id)) {
+        throw new UploadError(400, `invalid upload id: ${id}`);
       }
-      if (!parsed || parsed.id !== id) {
-        throw new UploadError(400, `corrupt staged upload metadata: ${id}`);
+      if (seen.has(id)) {
+        throw new UploadError(400, "duplicate upload id");
       }
-      plan.push({ kind: "staged", upload: parsed, dataPath, metaPath });
-      continue;
-    }
+      seen.add(id);
+      const dataPath = join(staging, id);
+      const metaPath = join(staging, `${id}.json`);
+      if (existsSync(dataPath) && existsSync(metaPath)) {
+        let parsed: Upload;
+        try {
+          parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Upload;
+        } catch {
+          throw new UploadError(400, `corrupt staged upload metadata: ${id}`);
+        }
+        if (!parsed || parsed.id !== id) {
+          throw new UploadError(400, `corrupt staged upload metadata: ${id}`);
+        }
+        if ((parsed.kind ?? "image") !== expectedKind) {
+          throw new UploadError(400, `upload ${id} is not ${expectedKind === "file" ? "a file attachment" : "an image"}`);
+        }
+        plan.push({ kind: "staged", upload: parsed, dataPath, metaPath });
+        continue;
+      }
 
-    const existing = existingMap.get(id);
-    if (existing && existsSync(uploadPath(uploadsRoot, root, id))) {
-      plan.push({ kind: "existing", upload: existing });
-      continue;
-    }
+      const existing = existingMap.get(id);
+      if (existing && existsSync(uploadPath(uploadsRoot, root, id))) {
+        if ((existing.kind ?? "image") !== expectedKind) {
+          throw new UploadError(400, `upload ${id} is not ${expectedKind === "file" ? "a file attachment" : "an image"}`);
+        }
+        plan.push({ kind: "existing", upload: existing });
+        continue;
+      }
 
-    throw new UploadError(400, `upload not found or out of scope: ${id}`);
+      throw new UploadError(400, `upload not found or out of scope: ${id}`);
+    }
   }
 
+  if (plan.length === 0) return [];
   const destDir = join(uploadsRoot, root);
   mkdirSync(destDir, { recursive: true, mode: 0o700 });
 
@@ -234,9 +334,97 @@ export function adoptUploads(
   return plan.map((item) => item.upload);
 }
 
-/** Remove every uploaded image of a deleted conversation. */
+/** Remove every uploaded image/file of a deleted conversation. */
 export function removeConversationUploads(uploadsRoot: string, root: string): void {
   rmSync(join(uploadsRoot, root), { recursive: true, force: true });
+}
+
+/** One file attachment materialized into the task's workspace. */
+export interface AttachedFile {
+  id: string;
+  name: string;
+  /** Workspace-relative path, e.g. "uploads/data.csv". */
+  path: string;
+  size: number;
+  content_type: string;
+}
+
+/** Subdirectory of the workspace that receives file attachments. */
+export const WORKSPACE_UPLOADS_DIR = "uploads";
+
+/**
+ * Copy adopted kind:"file" uploads into <workspace>/uploads/ so the agent can
+ * read/rework them with its normal tools. Runs service-side BEFORE the worker
+ * starts (the sandbox already grants rw on the workspace; the upload store
+ * itself stays unlisted).
+ *
+ * Naming: the sanitized upload name; on collision with a DIFFERENT file the
+ * upload id is inserted before the extension. A small service-written
+ * manifest (<workspace>/uploads/.manifest.json, uploadId -> filename) makes
+ * followups idempotent: an already-materialized upload is reused as-is, so a
+ * re-referenced attachment never clobbers the agent's edits. The manifest is
+ * a convenience only — the agent may rewrite it; worst case a later copy
+ * lands under a suffixed name.
+ */
+export function materializeFileUploads(
+  uploadsRoot: string,
+  root: string,
+  workspace: string,
+  uploads: readonly Upload[],
+): AttachedFile[] {
+  const files = uploads.filter((upload) => upload.kind === "file");
+  if (files.length === 0) return [];
+
+  const destDir = join(workspace, WORKSPACE_UPLOADS_DIR);
+  mkdirSync(destDir, { recursive: true });
+  const manifestPath = join(destDir, ".manifest.json");
+  let manifest: Record<string, string> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [id, name] of Object.entries(parsed)) {
+        if (isValidUploadId(id) && typeof name === "string" && name === sanitizeFileName(name)) {
+          manifest[id] = name;
+        }
+      }
+    }
+  } catch {
+    // missing/corrupt manifest: rebuild from scratch
+  }
+
+  const attached: AttachedFile[] = [];
+  let dirty = false;
+  for (const upload of files) {
+    const mapped = manifest[upload.id];
+    let filename = mapped && existsSync(join(destDir, mapped)) ? mapped : null;
+    if (!filename) {
+      const base = sanitizeFileName(upload.name);
+      const dot = base.lastIndexOf(".");
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : "";
+      filename = base;
+      if (existsSync(join(destDir, filename))) filename = `${stem}-${upload.id}${ext}`;
+      for (let n = 2; existsSync(join(destDir, filename)); n++) {
+        filename = `${stem}-${upload.id}-${n}${ext}`;
+      }
+      copyFileSync(uploadPath(uploadsRoot, root, upload.id), join(destDir, filename));
+      manifest[upload.id] = filename;
+      dirty = true;
+    }
+    attached.push({
+      id: upload.id,
+      name: upload.name,
+      path: `${WORKSPACE_UPLOADS_DIR}/${filename}`,
+      size: upload.size,
+      content_type: upload.content_type,
+    });
+  }
+  if (dirty) {
+    const tmp = join(destDir, ".tmp-manifest.json");
+    writeFileSync(tmp, JSON.stringify(manifest, null, 2));
+    renameSync(tmp, manifestPath);
+  }
+  return attached;
 }
 
 /** Sweep expired staged uploads and orphaned .tmp-* files from _staging/. */

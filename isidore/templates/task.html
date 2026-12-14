@@ -30,6 +30,11 @@
                   background: rgba(127,127,127,.06); line-height: 0; }
   .upload-thumb:hover { border-color: var(--accent); }
   .upload-thumb img { max-width: 140px; max-height: 140px; object-fit: cover; display: block; }
+  .upload-file { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid var(--line);
+                 border-radius: 3px; padding: .3rem .55rem; font-size: .78rem; max-width: 18rem; }
+  .upload-file:hover { border-color: var(--accent); text-decoration: none; }
+  .upload-file .upload-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .upload-file .upload-meta { color: var(--muted); flex: 0 0 auto; }
   .answer { margin-top: 1rem; padding-left: .8rem; border-left: 3px solid var(--line); }
   .answer .md { margin-top: .4rem; }
   .tools { margin-top: .5rem; }
@@ -93,6 +98,7 @@
   .upload-chip { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid var(--line);
                  padding: .25rem .4rem; font-size: .75rem; max-width: 15rem; }
   .upload-chip img { width: 2rem; height: 2rem; object-fit: cover; border-radius: 2px; flex: 0 0 auto; }
+  .upload-chip .upload-icon { flex: 0 0 auto; font-size: 1.1rem; line-height: 1; }
   .upload-chip .upload-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .upload-chip .upload-rm { background: transparent; color: var(--muted); border: 0; padding: 0 .25rem;
                             font: inherit; cursor: pointer; line-height: 1; }
@@ -121,11 +127,13 @@
   <div class="composer">
     <textarea id="prompt" placeholder="Follow-up question…" required></textarea>
     <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+    <input id="file-input" type="file" multiple hidden>
     <div class="upload-chips" id="upload-chips"></div>
     <div class="row">
       <select class="grow" id="model-select" hidden></select>
       <input class="grow" id="model-input" placeholder="model override (optional)">
       <button type="button" class="ghost" id="attach-btn">Attach image</button>
+      <button type="button" class="ghost" id="attach-file-btn" title="Attach any file (CSV, Excel, document, ...) to the agent's working directory">Attach file</button>
       <button type="submit" id="send">Send</button>
     </div>
     <p class="hint" id="vision-hint" hidden></p>
@@ -159,8 +167,11 @@ let visionModels = new Set();
 let conversationHasImages = false;
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_UPLOADS = 4;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_FILES = 8;
 const ALLOWED_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 let pendingImages = [];
+let pendingFiles = [];
 
 function canAttachImages() {
   if (!modelInfoLoaded) return false;
@@ -197,12 +208,19 @@ function setUploadError(msg) {
 }
 
 function renderChips() {
-  $("upload-chips").innerHTML = pendingImages.map((item, idx) => `
+  const imgChips = pendingImages.map((item, idx) => `
     <div class="upload-chip">
       <img src="${esc(item.url)}" alt="${esc(item.file.name)}">
       <span class="upload-name" title="${esc(item.file.name)} (${esc(fmtBytes(item.file.size))})">${esc(item.file.name)}</span>
       <button type="button" class="upload-rm" data-rm-img="${idx}" title="Remove">&times;</button>
-    </div>`).join("");
+    </div>`);
+  const fileChips = pendingFiles.map((item, idx) => `
+    <div class="upload-chip">
+      <span class="upload-icon" aria-hidden="true">&#128196;</span>
+      <span class="upload-name" title="${esc(item.file.name)} (${esc(fmtBytes(item.file.size))})">${esc(item.file.name)}</span>
+      <button type="button" class="upload-rm" data-rm-file="${idx}" title="Remove">&times;</button>
+    </div>`);
+  $("upload-chips").innerHTML = imgChips.join("") + fileChips.join("");
   document.querySelectorAll("[data-rm-img]").forEach((b) => {
     b.onclick = () => {
       const idx = Number(b.dataset.rmImg);
@@ -212,11 +230,19 @@ function renderChips() {
       renderChips();
     };
   });
+  document.querySelectorAll("[data-rm-file]").forEach((b) => {
+    b.onclick = () => {
+      pendingFiles.splice(Number(b.dataset.rmFile), 1);
+      setUploadError("");
+      renderChips();
+    };
+  });
 }
 
 function clearPendingImages() {
   for (const item of pendingImages) URL.revokeObjectURL(item.url);
   pendingImages = [];
+  pendingFiles = [];
   renderChips();
 }
 
@@ -244,6 +270,37 @@ function addFiles(files) {
   renderChips();
 }
 
+/** Arbitrary files become workspace attachments (no vision model needed). */
+function addDataFiles(files) {
+  setUploadError("");
+  for (const file of files) {
+    if (pendingFiles.length >= MAX_FILES) {
+      setUploadError("maximum " + MAX_FILES + " files per turn");
+      break;
+    }
+    if (file.size === 0) {
+      setUploadError(file.name + " is empty");
+      continue;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setUploadError(file.name + " exceeds the 50 MB limit");
+      continue;
+    }
+    pendingFiles.push({ file, id: null });
+  }
+  renderChips();
+}
+
+/** Drag-and-drop routing: vision images go to the model, everything else to the workspace. */
+function addAnyFiles(files) {
+  const images = [], others = [];
+  for (const file of files) {
+    (file.type && ALLOWED_TYPES.has(file.type) && canAttachImages() ? images : others).push(file);
+  }
+  if (images.length) addFiles(images);
+  if (others.length) addDataFiles(others);
+}
+
 async function uploadPendingImages() {
   const ids = [];
   for (const item of pendingImages) {
@@ -251,6 +308,27 @@ async function uploadPendingImages() {
     const headers = {"Content-Type": item.file.type || "application/octet-stream"};
     if (TOKEN) headers["Authorization"] = "Bearer " + TOKEN;
     const url = "/api/uploads?name=" + encodeURIComponent(item.file.name || "image.png");
+    const res = await fetch(url, {method: "POST", headers, body: item.file});
+    if (!res.ok) {
+      let errMsg = res.statusText;
+      try { const j = await res.json(); if (j && j.error) errMsg = j.error; } catch {}
+      throw new Error(errMsg);
+    }
+    const meta = await res.json();
+    item.id = meta.id;
+    ids.push(meta.id);
+  }
+  return ids;
+}
+
+async function uploadPendingFiles() {
+  const ids = [];
+  for (const item of pendingFiles) {
+    if (item.id) { ids.push(item.id); continue; }
+    const headers = {"Content-Type": "application/octet-stream"};
+    if (TOKEN) headers["Authorization"] = "Bearer " + TOKEN;
+    const url = "/api/files?name=" + encodeURIComponent(item.file.name || "file")
+      + "&type=" + encodeURIComponent(item.file.type || "application/octet-stream");
     const res = await fetch(url, {method: "POST", headers, body: item.file});
     if (!res.ok) {
       let errMsg = res.statusText;
@@ -342,16 +420,25 @@ function artifactList(task) {
   </div>`;
 }
 
-/** User-uploaded images attached to this turn, rendered as thumbnails. */
+/** User uploads attached to this turn: images as thumbnails, files as download chips. */
 function uploadList(task) {
   const uploads = Array.isArray(task.uploads) ? task.uploads : [];
   if (!uploads.length) return "";
-  return `<div class="uploads">${uploads.map((u) => {
+  const thumbs = uploads.filter((u) => u.kind !== "file").map((u) => {
     const src = `/api/tasks/${encodeURIComponent(task.id)}/uploads/${encodeURIComponent(u.id)}`;
     return `<a class="upload-thumb" href="${src}" target="_blank" rel="noopener" title="${esc(u.name)} (${esc(fmtBytes(u.size))})">
       <img src="${src}" alt="${esc(u.name)}" loading="lazy">
     </a>`;
-  }).join("")}</div>`;
+  });
+  const files = uploads.filter((u) => u.kind === "file").map((u) => {
+    const src = `/api/tasks/${encodeURIComponent(task.id)}/uploads/${encodeURIComponent(u.id)}`;
+    return `<a class="upload-file" href="${src}" download="${esc(u.name)}" title="${esc(u.name)} (${esc(fmtBytes(u.size))})">
+      <span aria-hidden="true">&#128196;</span>
+      <span class="upload-name">${esc(u.name)}</span>
+      <span class="upload-meta">${esc(fmtBytes(u.size))}</span>
+    </a>`;
+  });
+  return `<div class="uploads">${thumbs.join("")}${files.join("")}</div>`;
 }
 
 function turn(task) {
@@ -430,7 +517,7 @@ async function refreshApprovals() {
 
 function render(data) {
   $("root").textContent = data.id;
-  conversationHasImages = data.turns.some((t) => Array.isArray(t.uploads) && t.uploads.length > 0);
+  conversationHasImages = data.turns.some((t) => Array.isArray(t.uploads) && t.uploads.some((u) => u.kind !== "file"));
   const last = data.turns[data.turns.length - 1];
   if (modelInfoLoaded) {
     selectConversationModel(last ? last.model : null);
@@ -478,6 +565,11 @@ $("image-input").onchange = (ev) => {
   if (ev.target.files && ev.target.files.length) addFiles(ev.target.files);
   ev.target.value = "";
 };
+$("attach-file-btn").onclick = () => $("file-input").click();
+$("file-input").onchange = (ev) => {
+  if (ev.target.files && ev.target.files.length) addDataFiles(ev.target.files);
+  ev.target.value = "";
+};
 
 const promptEl = $("prompt");
 promptEl.addEventListener("dragenter", (ev) => { ev.preventDefault(); promptEl.classList.add("drag-over"); });
@@ -487,7 +579,7 @@ promptEl.addEventListener("drop", (ev) => {
   ev.preventDefault();
   promptEl.classList.remove("drag-over");
   if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
-    addFiles(ev.dataTransfer.files);
+    addAnyFiles(ev.dataTransfer.files);
   }
 });
 promptEl.addEventListener("paste", (ev) => {
@@ -510,8 +602,10 @@ $("ask").onsubmit = async (ev) => {
   $("send").disabled = true;
   try {
     const uploads = pendingImages.length ? await uploadPendingImages() : [];
+    const files = pendingFiles.length ? await uploadPendingFiles() : [];
     const payload = {prompt: text, model: chosenModel()};
     if (uploads.length) payload.uploads = uploads;
+    if (files.length) payload.files = files;
     await api("/api/tasks/" + encodeURIComponent(last.id) + "/followup",
       {method: "POST", body: JSON.stringify(payload)});
     $("prompt").value = "";

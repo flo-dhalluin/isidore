@@ -367,6 +367,30 @@ network is open, so a task can exfiltrate what it can read (its own workspace
 and tool cache); and `/proc/self` is allow-listed for the worker pid only,
 so command-tool children cannot read their own `/proc/self`.
 
+## File attachments
+
+Any file — CSV/Excel data, an office document to rework, a PDF, an archive —
+can be attached to a turn from the web UI ("Attach file", or drag-and-drop
+onto the prompt) or over the API: `POST /api/files?name=<filename>` stages it,
+then `files: ["u_…"]` on `POST /api/tasks` (or `/followup`) references it.
+
+Unlike images, files are **not model input**: before the worker starts, the
+runner copies them into the task's workspace under `uploads/` and annotates
+the prompt with their paths, so the agent reads and reworks them with its
+normal tools (and can return results with `send_file`). No vision-capable
+model is required. Names are sanitized; a name collision with a different
+file gets the upload id suffixed, and re-referencing an attachment on a
+follow-up never clobbers the agent's edits.
+
+Limits: 50 MB per file, 8 files per turn, 1 h staging TTL. Files share the
+service-only upload store, the download route
+(`GET /api/tasks/{id}/uploads/{uploadId}`, always `nosniff` + attachment) and
+the delete cascade with images; the store itself is never
+Landlock-allow-listed — only the workspace copies are visible to the task.
+
+See [isidore/README.md](isidore/README.md#file-attachments) for the API
+details.
+
 See [isidore/README.md](isidore/README.md#tool-registry) for the full layout,
 admin API and semantics.
 
