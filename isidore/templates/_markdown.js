@@ -30,8 +30,29 @@ function mdInline(text) {
     keep('<img src="' + mdSafeUrl(src) + '" alt="' + mdEmphasis(alt) + '" loading="lazy">'));
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) =>
     keep('<a href="' + mdSafeUrl(href) + '" target="_blank" rel="noopener noreferrer">' + mdEmphasis(label) + "</a>"));
-  text = text.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (m, url) =>
+  text = text.replace(/&lt;(https?:\/\/(?:[^\s<>"'&]|&amp;|&#39;|&quot;)+)&gt;/g, (m, url) =>
     keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>"));
+  // Bare URLs become clickable too: agents usually paste plain links, and
+  // without this they render as dead text. Runs AFTER the markdown forms
+  // above are stashed (and before emphasis), so it never reaches inside an
+  // existing <a>/<img>/<code> and emphasis cannot mangle URL underscores.
+  // Escaped ampersands (&amp; from query strings) are part of the URL; other
+  // entities (quotes, apostrophes) are prose boundaries, not URL characters.
+  text = text.replace(/https?:\/\/(?:[^\s<>"'&]|&amp;)+/g, (m) => {
+    let url = m;
+    let trail = "";
+    // Prose punctuation clinging to the URL is not part of it: trailing
+    // .,;:!? and unbalanced closing parens/brackets ("(see …/49)").
+    for (;;) {
+      const last = url[url.length - 1];
+      if (".,;:!?".includes(last)) { trail = last + trail; url = url.slice(0, -1); continue; }
+      if (last === ")" && url.split(")").length > url.split("(").length) { trail = last + trail; url = url.slice(0, -1); continue; }
+      if (last === "]" && url.split("]").length > url.split("[").length) { trail = last + trail; url = url.slice(0, -1); continue; }
+      break;
+    }
+    if (!/^https?:\/\/[^\s<>"']/.test(url)) return m;
+    return keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>") + trail;
+  });
   text = mdEmphasis(text);
   text = text.replace(/\n/g, "<br>");
   text = text.replace(/\u0000X(\d+)\u0000/g, (m, i) => stash[+i]);
