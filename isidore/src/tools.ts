@@ -32,6 +32,7 @@ import { ASKPASS_HELPER_NAME } from "./tool-cache.ts";
 import { validateCredentialEnvName } from "./credentials.ts";
 import { MAX_APPROVAL_TIMEOUT_S } from "./approvals.ts";
 import { newId, utcnow } from "./store.ts";
+import { OPTIONAL_EXTENSIONS, OPTIONAL_EXTENSION_NAMES } from "./optional-extensions.ts";
 
 export type ToolKind = "mcp" | "command" | "extension";
 export type ToolScope = "task" | "conversation" | "global";
@@ -150,6 +151,7 @@ export const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "codemode",
   "tool_search",
   "mcp",
+  "subagent",
 ]);
 
 /** Builtin names are reserved even when the corresponding URL is unset. */
@@ -162,6 +164,7 @@ const BUILTIN_NAMES: ReadonlySet<string> = new Set([
   "codemode",
   "tool_search",
   "mcp",
+  "subagent",
 ]);
 
 const NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -527,6 +530,8 @@ const FILES_DESCRIPTION =
   "Send files from this task's workspace to the user: send_file copies a file and adds a download link to the task view";
 const APPROVALS_DESCRIPTION =
   "Ask a human to approve a specific action before doing it: request_approval blocks until approved, denied or expired (default 120s, max 600s)";
+const SUBAGENT_DESCRIPTION =
+  "Optional Pi extension: the subagent tool delegates work to isolated child agents (single, parallel or chain) with built-in worker, scout, planner and reviewer profiles";
 /**
  * MCP client timeout for the approvals server. It must EXCEED the approval
  * cap, or Pi would abort the tool call before the service's own expiry.
@@ -548,9 +553,15 @@ function builtinProvenance(): ToolManifest["provenance"] {
  * /mcp/files. With neither URL nor port those entries are omitted (bare
  * dev/test environments).
  * The codemode/tool_search/mcp entries are informational — the worker already
- * loads those extensions through the SDK factories.
+ * loads those extensions through the SDK factories. Optional extensions
+ * (opt-in via the web UI) are included only when enabled, so a disabled one
+ * never reaches a worker's composed tool set.
  */
-export function builtinManifests(env: NodeJS.ProcessEnv, port?: number): ToolManifest[] {
+export function builtinManifests(
+  env: NodeJS.ProcessEnv,
+  port?: number,
+  opts: { enabledExtensions?: ReadonlySet<string> } = {},
+): ToolManifest[] {
   const manifests: ToolManifest[] = [];
   const browserUrl = env.PI_SANDBOX_BROWSER_URL;
   if (browserUrl) {
@@ -631,6 +642,11 @@ export function builtinManifests(env: NodeJS.ProcessEnv, port?: number): ToolMan
     ["tool_search", "Built into the worker (createToolSearchExtension): search and load deferred tools"],
     ["mcp", "Built into the worker (createMcpExtension): connects the registered MCP servers"],
   ];
+  for (const extension of OPTIONAL_EXTENSIONS) {
+    if (opts.enabledExtensions?.has(extension.name) && OPTIONAL_EXTENSION_NAMES.has(extension.name)) {
+      extensions.push([extension.name, extension.name === "subagent" ? SUBAGENT_DESCRIPTION : extension.description]);
+    }
+  }
   for (const [name, description] of extensions) {
     manifests.push({
       id: `builtin:${name}`,
@@ -1141,7 +1157,13 @@ export class ToolRegistry {
    * skipping later ones with a warning.
    */
   resolveFor(
-    opts: { rootId: string | null; taskId: string | null; inherited?: Array<{ id: string; version: number }> },
+    opts: {
+      rootId: string | null;
+      taskId: string | null;
+      inherited?: Array<{ id: string; version: number }>;
+      /** Optional built-in extensions enabled for THIS task/conversation. */
+      extensions?: readonly string[];
+    },
     warnings: string[] = [],
   ): ResolvedTool[] {
     const resolved: ResolvedTool[] = [];
@@ -1163,7 +1185,10 @@ export class ToolRegistry {
       seenNames.add(manifest.name);
       resolved.push({ manifest, cachePath: null });
     };
-    for (const manifest of builtinManifests(this.env, this.port)) {
+    const enabledExtensions = new Set(
+      (opts.extensions ?? []).filter((name) => typeof name === "string" && OPTIONAL_EXTENSION_NAMES.has(name)),
+    );
+    for (const manifest of builtinManifests(this.env, this.port, { enabledExtensions })) {
       push(manifest);
     }
     const active = this.list().filter(

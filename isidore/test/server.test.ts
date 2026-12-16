@@ -83,6 +83,9 @@ test("serves the UI, API and runs a task end to end", async () => {
     // Image upload UI controls are wired up in index.html.
     assert.match(index.body, /id="attach-btn"/);
     assert.match(index.body, /vision_models/);
+    // Optional extensions are chosen per task on the new-task form.
+    assert.match(index.body, /id="ext-options"/);
+    assert.match(index.body, /optional_extensions/);
     // The approval Deny button has a matching danger style.
     assert.match(index.body, /button\.danger \{ background: transparent; color: #c53030;/);
     // The logo doubles as the favicon; the asset is public (no token needed).
@@ -107,12 +110,17 @@ test("serves the UI, API and runs a task end to end", async () => {
     // The task page renders uploaded image thumbnails and attach controls.
     assert.match(taskPage.body, /uploadList/);
     assert.match(taskPage.body, /id="attach-btn"/);
+    // Optional extensions are toggled per conversation on the task page.
+    assert.match(taskPage.body, /id="ext-options"/);
+    assert.match(taskPage.body, /\/extensions/);
 
     const toolsPage = await app.inject({ method: "GET", url: "/tools", headers: adminAuth });
     assert.equal(toolsPage.statusCode, 200);
     assert.match(toolsPage.body, /id="tools"/);
     assert.match(toolsPage.body, /tool registry/);
     assert.match(toolsPage.body, /\/api\/tools/);
+    // Optional extensions are per task/conversation, not global on /tools.
+    assert.doesNotMatch(toolsPage.body, /id="extensions-panel"/);
     // Like the other UI pages, no server-side data (token) is injected.
     assert.ok(!toolsPage.body.includes(ADMIN));
 
@@ -194,6 +202,8 @@ test("no token => 401 on every authenticated surface", async () => {
       ["GET", "/tasks/t_abc"],
       ["GET", "/tools"],
       ["GET", "/api/tools"],
+      ["GET", "/api/tasks/t_x/extensions"],
+      ["POST", "/api/tasks/t_x/extensions/subagent/enable"],
     ] as const) {
       const response = await app.inject({ method, url, payload: method === "POST" ? { prompt: "x" } : undefined });
       assert.equal(response.statusCode, 401, `${method} ${url}`);

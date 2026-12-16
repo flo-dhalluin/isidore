@@ -104,6 +104,11 @@
                             font: inherit; cursor: pointer; line-height: 1; }
   .upload-chip .upload-rm:hover { color: #c53030; }
   #upload-err { margin: .4rem 0 0; font-size: .82rem; }
+  .ext-options { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .55rem; }
+  .ext-options[hidden] { display: none; }
+  .ext-opt { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid var(--line);
+             padding: .25rem .5rem; font-size: .78rem; color: var(--muted); cursor: pointer; }
+  .ext-opt input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
 {% endblock %}
 {% block body %}
 <header class="bar">
@@ -136,6 +141,7 @@
       <button type="button" class="ghost" id="attach-file-btn" title="Attach any file (CSV, Excel, document, ...) to the agent's working directory">Attach file</button>
       <button type="submit" id="send">Send</button>
     </div>
+    <div class="ext-options" id="ext-options" hidden title="Applies to future turns in this conversation"></div>
     <p class="hint" id="vision-hint" hidden></p>
     <p class="warn" id="model-warn" hidden></p>
     <p class="err" id="upload-err" hidden></p>
@@ -365,6 +371,46 @@ function setupModelPicker(info) {
 
 function chosenModel() {
   return modelPicker ? (modelPicker.value || null) : ($("model-input").value || null);
+}
+
+/** Conversation-scoped optional extensions: toggling updates the root task for future turns. */
+async function toggleConversationExtension(name, enabled) {
+  const verb = enabled ? "enable" : "disable";
+  await api("/api/tasks/" + encodeURIComponent(ROOT) + "/extensions/" + encodeURIComponent(name) + "/" + verb,
+    {method: "POST"});
+  await refreshExtensions();
+}
+
+function renderExtensionOptions(extensions) {
+  const el = $("ext-options");
+  if (!extensions.length) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = extensions.map((ext) => `
+    <label class="ext-opt" title="${esc(ext.description || "")}">
+      <input type="checkbox" data-ext-name="${esc(ext.name)}"${ext.enabled ? " checked" : ""}>
+      ${esc(ext.title || ext.name)}
+    </label>`).join("");
+  el.hidden = false;
+  el.querySelectorAll("input[data-ext-name]").forEach((input) => {
+    input.onchange = async () => {
+      const enabled = input.checked;
+      input.disabled = true;
+      try { await toggleConversationExtension(input.dataset.extName, enabled); }
+      catch (e) { alert(e.message); await refreshExtensions(); }
+    };
+  });
+}
+
+async function refreshExtensions() {
+  try {
+    const data = await api("/api/tasks/" + encodeURIComponent(ROOT) + "/extensions");
+    renderExtensionOptions(data.extensions || []);
+  } catch (e) {
+    $("ext-options").hidden = true;
+  }
 }
 
 /** Preselect the conversation's model once, so a follow-up keeps it. */
@@ -649,6 +695,7 @@ $("delete").onclick = async () => {
 
 (async () => {
   try { setupModelPicker(await api("/api/info")); } catch (e) { /* keep free text */ }
+  await refreshExtensions();
   refresh();
   setInterval(refresh, 2000);
 })();

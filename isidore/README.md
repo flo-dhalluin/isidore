@@ -60,18 +60,21 @@ REST API:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/info` | feature flags (scheduler, telegram, model, model whitelist, `vision_models`) |
+| `GET` | `/api/info` | feature flags (scheduler, telegram, model, model whitelist, `vision_models`, `optional_extensions`) |
 | `GET` | `/api/auth/whoami` | caller identity: `{admin:true}` or `{task_id, root_id, origin}` |
 | `POST` | `/api/uploads?name=` | upload a binary image (PNG/JPEG/GIF/WebP, ≤8 MiB, admin-only) → 201 |
 | `POST` | `/api/files?name=&type=` | upload any file as a workspace attachment (≤50 MB, admin-only) → 201 |
 | `GET` | `/api/tasks?limit=50&status=running` | list tasks |
-| `POST` | `/api/tasks` | `{prompt, model?, uploads?, files?, origin?, schedule_id?}` → 202 (model must be whitelisted; vision-gated when `uploads` present; `files` are workspace attachments, no vision gating) |
+| `POST` | `/api/tasks` | `{prompt, model?, extensions?, uploads?, files?, origin?, schedule_id?}` → 202 (model must be whitelisted; vision-gated when `uploads` present; `files` are workspace attachments, no vision gating; `extensions` is an optional per-task list of optional extension names) |
 | `GET` | `/api/tasks/{id}` | one task, including output |
 | `GET` | `/api/tasks/{id}/artifacts/{artifactId}` | download a file published with `send_file` |
 | `GET` | `/api/tasks/{id}/uploads/{uploadId}` | download a user-uploaded image or file attachment of a turn |
 | `DELETE` | `/api/tasks/{id}` | delete a finished conversation + workspace + uploads |
 | `GET` | `/api/tasks/{id}/thread` | every turn of a conversation, oldest first |
-| `POST` | `/api/tasks/{id}/followup` | `{prompt, model?, uploads?, files?}` → 202, continues the conversation |
+| `POST` | `/api/tasks/{id}/followup` | `{prompt, model?, extensions?, uploads?, files?}` → 202, continues the conversation (omitted `extensions` inherit the conversation's root list) |
+| `GET` | `/api/tasks/{id}/extensions` | list optional extensions and enabled state for this conversation |
+| `POST` | `/api/tasks/{id}/extensions/{name}/enable` | enable an optional extension for future turns of this conversation (admin-only) |
+| `POST` | `/api/tasks/{id}/extensions/{name}/disable` | disable an optional extension for future turns of this conversation (admin-only) |
 | `POST` | `/api/tasks/{id}/cancel` | cancel a queued/running task (hard kill of the worker tree) |
 | `POST` | `/api/tasks/{id}/interrupt` | gracefully stop a running turn: the worker aborts the agent loop (SIGUSR2), partial output and session are kept, the turn ends `cancelled`; hard-cancel fallback if the worker does not settle |
 | `GET` | `/api/schedules` | proxy to the scheduler |
@@ -136,6 +139,38 @@ Storage (service-only; the sandbox denies `/state/tools` to workers):
 /state/tools/<id>/<version>/               immutable: manifest.json + files/<name>
 /state/tool-cache/<root>/<id>/<version>/   per-conversation copies of command sources, mounted read-only
 ```
+
+### Optional extensions (sub-agent)
+
+The worker can load one opt-in built-in Pi extension, `subagent`. It is
+**disabled by default** and enabled **per task / conversation**, never
+process-globally: pick it on the new-task form when starting a conversation,
+or toggle it on the conversation/task page for future turns (or call the
+per-conversation `/api/tasks/.../extensions/...` admin routes above). The root
+task record stores the conversation's extension list; each turn stores its own
+snapshot and inherits the root list when omitted, so enabling/disabling affects
+future turns while running/past turns keep their composed tool set.
+`/api/info` exposes the available definitions under `optional_extensions`.
+
+When enabled for a task, the worker composes a `builtin:subagent` manifest and loads an
+in-process extension that registers the `subagent` tool. Instead of spawning a
+nested `pi` CLI (which has no credentials because isidore keeps the OpenRouter
+key in memory, never in the worker env), each child is an SDK
+`createAgentSession()` inside the same worker: it shares the worker's in-memory
+`ModelRuntime`, uses an in-memory session (isolated context, no session-file
+bleed), an isolated resource loader (no recursive user extensions, skills,
+prompts or MCP servers), scrubbed bash env, and only the built-in coding tools
+allowed by its profile. Built-in profiles (each with a default model from the
+isidore whitelist): `worker` (default, full tools,
+`openrouter/qwen/qwen4-max`), `scout` (`openrouter/google/gemma-4-26b-a4b-it`),
+`planner` (`openrouter/deepseek/deepseek-flash-latest`) and `reviewer`
+(`openrouter/qwen/qwen4-max`) (the last three read-only). Modes: single
+`{agent?, task, model?}`, parallel `{tasks: [...]}` (max 8, 4 concurrent), or
+sequential `{chain: [...]}` with `{previous}` substitution. Each task/step may
+override its profile's model with `model` (must be in the isidore model
+whitelist); omitted, the profile default is used. Children run in the same
+workspace under the same Landlock sandbox, so enabling the extension increases
+model/tool usage but not filesystem/network reach.
 
 ### Authoring
 

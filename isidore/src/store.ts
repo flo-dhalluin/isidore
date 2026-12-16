@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { normalizeOptionalExtensions } from "./optional-extensions.ts";
 
 export type Status = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timeout";
 
@@ -77,6 +78,13 @@ export interface Task {
   inherited_from: string | null;
   /** Pinned {id,version} snapshot of the parent conversation's active tools at spawn. */
   inherited_tools: Array<{ id: string; version: number }> | null;
+  /**
+   * Optional built-in Pi extensions enabled for this task/conversation (e.g.
+   * "subagent"). Empty by default; the root task's list is the conversation
+   * setting inherited by future turns, while each task spawns with its own
+   * snapshot.
+   */
+  extensions: string[];
   workspace: string | null;
   tool_calls: ToolCall[];
   /** Files published with the files MCP (send_file), newest last. */
@@ -119,7 +127,7 @@ export const isDone = (task: Task): boolean => TERMINAL_STATUSES.has(task.status
 export const publicTask = (task: Task): PublicTask => ({ ...task, done: isDone(task) });
 
 export function createTask(prompt: string, overrides: Partial<Task> = {}): Task {
-  return {
+  const task: Task = {
     prompt,
     id: newId(),
     status: "queued",
@@ -136,6 +144,7 @@ export function createTask(prompt: string, overrides: Partial<Task> = {}): Task 
     thread_id: null,
     inherited_from: null,
     inherited_tools: null,
+    extensions: [],
     workspace: null,
     tool_calls: [],
     artifacts: [],
@@ -143,6 +152,8 @@ export function createTask(prompt: string, overrides: Partial<Task> = {}): Task 
     warnings: [],
     ...overrides,
   };
+  task.extensions = normalizeOptionalExtensions(task.extensions);
+  return task;
 }
 
 const KNOWN_FIELDS: ReadonlySet<string> = new Set([
@@ -162,6 +173,7 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "thread_id",
   "inherited_from",
   "inherited_tools",
+  "extensions",
   "workspace",
   "tool_calls",
   "artifacts",
@@ -181,6 +193,7 @@ function fromDict(data: Record<string, unknown>): Task {
   if (!Array.isArray(task.uploads)) task.uploads = [];
   if (!Array.isArray(task.tool_calls)) task.tool_calls = [];
   if (!Array.isArray(task.warnings)) task.warnings = [];
+  task.extensions = normalizeOptionalExtensions(task.extensions);
   return task;
 }
 

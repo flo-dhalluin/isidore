@@ -33,6 +33,7 @@ import type { ToolCredentials } from "./credentials.ts";
 import { scrubEnv } from "./env-scrub.ts";
 import { configureWorkerHttpDispatcher } from "./http-dispatcher.ts";
 import { createRegistryExtension, type ApprovalWaitEvent, type CredentialWarning } from "./registry-extension.ts";
+import { createSubagentExtension } from "./subagent-extension.ts";
 import type { ResolvedTool } from "./tools.ts";
 
 /**
@@ -199,8 +200,20 @@ async function main(): Promise<number> {
   // servers. Human-authored extension tools (kind extension with an entry and
   // a tool-cache copy) load as regular extension modules.
   const tools = request.tools ?? [];
+  // Optional sub-agent extension: present (and active) only when a human
+  // enabled it through the web UI; disabled by default. Its factory shares
+  // this worker's ModelRuntime so child sessions reuse the in-memory key
+  // without exposing it to env or spawning a nested `pi` CLI.
+  const subagentEnabled = tools.some(
+    (tool) =>
+      tool.manifest.id === "builtin:subagent" &&
+      tool.manifest.kind === "extension" &&
+      tool.manifest.status === "active",
+  );
   // Defense in depth: only HUMAN-authored extension modules are loaded, on
-  // top of validateToolInput's human-only gating at authoring time.
+  // top of validateToolInput's human-only gating at authoring time. The
+  // builtin:subagent manifest has no extension.entry and is loaded via its
+  // inline factory, never through additionalExtensionPaths.
   const additionalExtensionPaths = tools
     .filter(
       (tool) =>
@@ -257,6 +270,9 @@ async function main(): Promise<number> {
           }),
         );
       },
+      ...(subagentEnabled
+        ? [createSubagentExtension({ modelRuntime, defaultModel: model, defaultThinkingLevel: thinkingLevel, cwd, agentDir })]
+        : []),
       createRegistryExtension({
         tools,
         cwd,
