@@ -96,3 +96,11 @@ test("multiple bare URLs in one paragraph each get their own link", () => {
   assert.ok(html.includes(anchor("https://two.example/y")));
   assert.equal((html.match(/<a /g) ?? []).length, 2);
 });
+
+test("URL schemes are matched case-insensitively", () => {
+  const bare = mdToHtml("open HTTPS://EXAMPLE.COM/Path now");
+  assert.ok(bare.includes(anchor("HTTPS://EXAMPLE.COM/Path")));
+  const angle = mdToHtml("<HTTP://example.com/x>");
+  assert.ok(angle.includes(anchor("HTTP://example.com/x")));
+  assert.equal((angle.match(/<a /g) ?? []).length, 1);
+});

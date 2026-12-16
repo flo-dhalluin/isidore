@@ -30,7 +30,7 @@ function mdInline(text) {
     keep('<img src="' + mdSafeUrl(src) + '" alt="' + mdEmphasis(alt) + '" loading="lazy">'));
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) =>
     keep('<a href="' + mdSafeUrl(href) + '" target="_blank" rel="noopener noreferrer">' + mdEmphasis(label) + "</a>"));
-  text = text.replace(/&lt;(https?:\/\/(?:[^\s<>"'&]|&amp;|&#39;|&quot;)+)&gt;/g, (m, url) =>
+  text = text.replace(/&lt;(https?:\/\/(?:[^\s<>"'&]|&amp;|&#39;|&quot;)+)&gt;/gi, (m, url) =>
     keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>"));
   // Bare URLs become clickable too: agents usually paste plain links, and
   // without this they render as dead text. Runs AFTER the markdown forms
@@ -38,7 +38,7 @@ function mdInline(text) {
   // existing <a>/<img>/<code> and emphasis cannot mangle URL underscores.
   // Escaped ampersands (&amp; from query strings) are part of the URL; other
   // entities (quotes, apostrophes) are prose boundaries, not URL characters.
-  text = text.replace(/https?:\/\/(?:[^\s<>"'&]|&amp;)+/g, (m) => {
+  text = text.replace(/https?:\/\/(?:[^\s<>"'&]|&amp;)+/gi, (m) => {
     let url = m;
     let trail = "";
     // Prose punctuation clinging to the URL is not part of it: trailing
@@ -50,7 +50,7 @@ function mdInline(text) {
       if (last === "]" && url.split("]").length > url.split("[").length) { trail = last + trail; url = url.slice(0, -1); continue; }
       break;
     }
-    if (!/^https?:\/\/[^\s<>"']/.test(url)) return m;
+    if (!/^https?:\/\/[^\s<>"']/i.test(url)) return m;
     return keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>") + trail;
   });
   text = mdEmphasis(text);
