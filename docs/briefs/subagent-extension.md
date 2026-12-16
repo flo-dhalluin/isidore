@@ -72,16 +72,23 @@ The reference extension assumes a normal Pi CLI environment. In isidore:
     child; usage/model calls count against the same task/provider account.
   - Abort signal aborts/disposes child sessions; errors are returned as tool
     results instead of crashing the parent session.
-- `src/optional-extensions.ts`: metadata for optional built-ins (`subagent`,
-  default off).
-- `src/tools.ts`: `ToolRegistry` persists enabled optional extensions in the
-  service-only `<stateDir>/tools/extensions.json` (atomic rename, 0600) and
-  `builtinManifests()` includes `builtin:subagent` only when enabled. `subagent`
-  is a reserved/builtin name so stored tools cannot shadow it.
+- `src/optional-extensions.ts`: metadata and validation/normalization helpers
+  for optional built-ins (`subagent`, default off).
+- `src/store.ts`: each `Task` carries an `extensions: string[]` snapshot
+  (default `[]`). The root task's list is the conversation setting; new turns
+  inherit it unless an admin follow-up explicitly overrides it.
+- `src/tools.ts` / `src/runner.ts`: `builtinManifests()` includes
+  `builtin:subagent` only when the task/conversation's `extensions` list asks
+  for it; nothing is toggled process-globally. `subagent` is a reserved/builtin
+  name so stored tools cannot shadow it.
 - `src/worker.ts`: when `builtin:subagent` is present and active in the
   composed tool set, adds `createSubagentExtension(...)` to the worker's
   `extensionFactories`; otherwise the extension is never loaded.
-- `src/tools-api.ts` + `templates/tools.html`: admin-only
-  `GET /api/extensions`, `POST /api/extensions/{name}/enable|disable`, and the
-  **optional extensions** panel on `/tools` with an enable/disable button.
-  `/api/info` exposes the booleans under `extensions`.
+- `src/server.ts` + templates: per-task `extensions?` on task creation and
+  follow-up (task tokens always inherit the human-controlled conversation
+  setting), admin-only per-conversation toggle routes
+  `GET /api/tasks/{id}/extensions` and
+  `POST /api/tasks/{id}/extensions/{name}/enable|disable`, a checkbox on the
+  new-task form (`index.html`), and a conversation toggle on the task page
+  (`task.html`). `/api/info` exposes the static definitions under
+  `optional_extensions`.

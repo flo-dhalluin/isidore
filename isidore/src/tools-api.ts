@@ -479,30 +479,6 @@ export function registerToolsApi(app: FastifyInstance, opts: ToolsApiOptions): v
     return { tools };
   });
 
-  // Optional built-in extensions (e.g. subagent): disabled by default and
-  // toggled by a human from the /tools web UI. The setting persists under the
-  // service-only tool registry root; new spawns compose the extension only
-  // when enabled. Admin-only like the rest of /api/tools.
-  app.get("/api/extensions", async (request, reply) => {
-    if (!adminOnly(request, reply, opts)) return;
-    return { extensions: registry.listOptionalExtensions() };
-  });
-
-  const setExtension = (request: FastifyRequest, reply: FastifyReply, enabled: boolean) => {
-    if (!adminOnly(request, reply, opts)) return;
-    const name = (request.params as { name: string }).name;
-    const current = registry.listOptionalExtensions().find((extension) => extension.name === name);
-    if (!current) return reply.code(404).send({ error: `unknown extension: ${name}` });
-    if (current.enabled === enabled) {
-      return reply.code(409).send({ error: `extension ${name} is already ${enabled ? "enabled" : "disabled"}` });
-    }
-    const extension = registry.setOptionalExtensionEnabled(name, enabled);
-    return { extension };
-  };
-
-  app.post("/api/extensions/:name/enable", async (request, reply) => setExtension(request, reply, true));
-  app.post("/api/extensions/:name/disable", async (request, reply) => setExtension(request, reply, false));
-
   // Export: a self-contained bundle (command/extension sources travel inside
   // the manifest) that POST /api/tools/import can recreate on another instance
   // and that the /tools panel downloads. `ids` narrows it to specific tools

@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { createReadStream, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { artifactPath, contentDisposition, removeConversationArtifacts } from "./artifacts.ts";
@@ -18,6 +18,13 @@ import { TaskStore, isDone, newId, publicTask, rootId, type Upload } from "./sto
 import { readTemplateAsset, renderTemplate } from "./templates.ts";
 import { TokenRegistry } from "./tokens.ts";
 import { ToolRegistry } from "./tools.ts";
+import {
+  OPTIONAL_EXTENSIONS,
+  isOptionalExtensionName,
+  normalizeOptionalExtensions,
+  optionalExtensionStates,
+  parseOptionalExtensions,
+} from "./optional-extensions.ts";
 import { removeToolCacheCopies } from "./tool-cache.ts";
 import { registerToolsApi } from "./tools-api.ts";
 import { registerToolsMcp } from "./tools-mcp.ts";
@@ -79,6 +86,20 @@ export async function createApp(
   }
 
   const store = new TaskStore(tasksDir(settings), settings.maxOutput);
+  const conversationExtensions = (root: string): string[] => {
+    const rootTask = store.get(root);
+    return rootTask ? normalizeOptionalExtensions(rootTask.extensions) : [];
+  };
+  const setConversationExtension = (root: string, name: string, enabled: boolean): string[] => {
+    const rootTask = store.get(root);
+    if (!rootTask) return [];
+    const current = new Set(normalizeOptionalExtensions(rootTask.extensions));
+    if (enabled) current.add(name);
+    else current.delete(name);
+    rootTask.extensions = OPTIONAL_EXTENSIONS.map((extension) => extension.name).filter((entry) => current.has(entry));
+    store.update(rootTask);
+    return rootTask.extensions;
+  };
   // Model whitelist (built-in MODEL_WHITELIST): empty means no restriction.
   // The default model is always part of the whitelist.
   const allowedModels = new Set(settings.models);
@@ -286,7 +307,7 @@ export async function createApp(
       max_workers: settings.maxWorkers,
       telegram: Boolean(settings.telegramToken),
       telegram_mode: bot?.mode ?? null,
-      extensions: Object.fromEntries(registry.listOptionalExtensions().map((extension) => [extension.name, extension.enabled])),
+      optional_extensions: OPTIONAL_EXTENSIONS,
     };
   });
 
@@ -384,6 +405,12 @@ export async function createApp(
     if (model && !modelAllowed(model)) {
       return reply.code(400).send({ error: `model not allowed: ${model}` });
     }
+    let requestedExtensions: string[] | null = null;
+    if (body.extensions !== undefined && body.extensions !== null) {
+      const parsed = parseOptionalExtensions(body.extensions);
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      requestedExtensions = parsed.value;
+    }
     let uploadIds: string[];
     let fileIds: string[];
     try {
@@ -434,6 +461,9 @@ export async function createApp(
         origin: auth.scope.origin,
         model,
         uploads,
+        // Body extensions are ignored for task-token follow-ups; the
+        // conversation's human-controlled setting is inherited.
+        extensions: conversationExtensions(auth.scope.rootId),
       });
       return reply.code(202).send(publicTask(task));
     }
@@ -467,6 +497,7 @@ export async function createApp(
       origin: String(body.origin ?? "web"),
       schedule_id: body.schedule_id ? String(body.schedule_id) : null,
       uploads,
+      extensions: requestedExtensions ?? (conversationId !== null ? conversationExtensions(conversationId) : []),
       ...(conversationId !== null
         ? { inherited_from: conversationId, inherited_tools: registry.snapshotConversation(conversationId) }
         : {}),
@@ -634,6 +665,45 @@ export async function createApp(
     return { id: rootId(task), running: turns.some((turn) => !isDone(turn)), turns: turns.map(publicTask) };
   });
 
+  // Optional built-in extensions are scoped to ONE task/conversation, never
+  // process-global. The root task's `extensions` list is the conversation
+  // setting inherited by future turns; reads allow the conversation's own task
+  // token, mutations are admin-only (the human web UI).
+  app.get("/api/tasks/:taskId/extensions", async (request, reply) => {
+    const auth = resolveAuth(request, adminToken, tokens);
+    if (!auth) return deny(reply);
+    const task = store.get((request.params as { taskId: string }).taskId);
+    if (!task) return notFound(reply);
+    if (auth.kind === "task" && rootId(task) !== auth.scope.rootId) return notFound(reply);
+    return { extensions: optionalExtensionStates(conversationExtensions(rootId(task))) };
+  });
+
+  const toggleTaskExtension = (request: FastifyRequest, reply: FastifyReply, enabled: boolean) => {
+    const auth = resolveAuth(request, adminToken, tokens);
+    if (auth?.kind !== "admin") return deny(reply);
+    const { taskId, name } = request.params as { taskId: string; name: string };
+    const task = store.get(taskId);
+    if (!task) return notFound(reply);
+    if (!isOptionalExtensionName(name)) return reply.code(404).send({ error: `unknown optional extension: ${name}` });
+    const root = rootId(task);
+    const rootTask = store.get(root);
+    if (!rootTask) return notFound(reply);
+    const current = conversationExtensions(root);
+    if (current.includes(name) === enabled) {
+      return reply.code(409).send({ error: `extension ${name} is already ${enabled ? "enabled" : "disabled"} for this conversation` });
+    }
+    const extensions = setConversationExtension(root, name, enabled);
+    const extension = optionalExtensionStates(extensions).find((entry) => entry.name === name);
+    return { extension, extensions: optionalExtensionStates(extensions) };
+  };
+
+  app.post("/api/tasks/:taskId/extensions/:name/enable", async (request, reply) =>
+    toggleTaskExtension(request, reply, true),
+  );
+  app.post("/api/tasks/:taskId/extensions/:name/disable", async (request, reply) =>
+    toggleTaskExtension(request, reply, false),
+  );
+
   app.post("/api/tasks/:taskId/followup", async (request, reply) => {
     const auth = resolveAuth(request, adminToken, tokens);
     if (!auth) return deny(reply);
@@ -655,6 +725,12 @@ export async function createApp(
       model = null;
     }
     const chosenModel = model ? String(model) : null;
+    let requestedExtensions: string[] | null = null;
+    if (body.extensions !== undefined && body.extensions !== null) {
+      const parsed = parseOptionalExtensions(body.extensions);
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      requestedExtensions = parsed.value;
+    }
     let uploadIds: string[];
     let fileIds: string[];
     try {
@@ -696,12 +772,17 @@ export async function createApp(
         throw error;
       }
     }
+    const root = rootId(parent);
     const task = runner.create(prompt, {
       parent_id: parent.id,
-      thread_id: rootId(parent),
+      thread_id: root,
       model: chosenModel,
       origin: parent.origin,
       uploads,
+      // Task tokens ignore body extensions; admins may override per turn,
+      // otherwise the conversation's root setting is inherited.
+      extensions:
+        auth.kind === "admin" && requestedExtensions !== null ? requestedExtensions : conversationExtensions(root),
     });
     return reply.code(202).send(publicTask(task));
   });

@@ -152,7 +152,7 @@ open "http://127.0.0.1:8920/?token=$TOKEN"
 The API/UI accept the admin token (above) or a per-task capability token scoped
 to one conversation; see [isidore/README.md](isidore/README.md#authentication).
 Optional built-in Pi extensions are off by default; the opt-in `subagent` tool
-can be enabled from the **optional extensions** panel on `/tools`
+is enabled per task/conversation from the new-task form or the conversation page
 (see [isidore/README.md](isidore/README.md#optional-extensions-sub-agent)).
 
 ### Telegram

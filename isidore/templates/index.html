@@ -73,6 +73,11 @@
   .upload-chip .upload-rm:hover { color: #c53030; }
   .hint { color: var(--muted); font-size: .8rem; margin: .45rem 0 0; }
   #upload-err { margin: .45rem 0 0; font-size: .82rem; }
+  .ext-options { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .55rem; }
+  .ext-options[hidden] { display: none; }
+  .ext-opt { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid var(--line);
+             padding: .25rem .5rem; font-size: .78rem; color: var(--muted); cursor: pointer; width: auto; }
+  .ext-opt input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
   /* Pending out-of-band approvals, polled while tasks run. */
   .approvals:empty { display: none; }
   .approval { border: 1px solid #b7791f; border-left: 3px solid #b7791f; padding: .7rem .8rem;
@@ -109,6 +114,7 @@
           <button type="button" class="ghost" id="attach-file-btn" title="Attach any file (CSV, Excel, document, ...) to the agent's working directory">Attach file</button>
           <button type="submit">Run now</button>
         </div>
+        <div class="ext-options" id="ext-options" hidden></div>
         <p class="hint" id="vision-hint" hidden></p>
         <p class="err" id="upload-err" hidden></p>
       </form>
@@ -308,6 +314,21 @@ async function uploadPendingFiles() {
 }
 
 /** Use the server's model whitelist as a dropdown; keep free text when unset. */
+function setupOptionalExtensions(info) {
+  const defs = Array.isArray(info.optional_extensions) ? info.optional_extensions : [];
+  const el = $("ext-options");
+  if (!defs.length) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = defs.map((ext) =>
+    `<label class="ext-opt" title="${esc(ext.description || "")}">
+      <input type="checkbox" value="${esc(ext.name)}"> ${esc(ext.title || ext.name)}
+    </label>`).join("");
+  el.hidden = false;
+}
+
 function setupModelPicker(info) {
   infoLoaded = true;
   visionModels = new Set(Array.isArray(info.vision_models) ? info.vision_models : []);
@@ -582,6 +603,8 @@ $("run").onsubmit = async (ev) => {
     const payload = {prompt: $("prompt").value, model: chosenModel()};
     if (uploads.length) payload.uploads = uploads;
     if (files.length) payload.files = files;
+    const extensions = [...document.querySelectorAll("#ext-options input[type=checkbox]:checked")].map((el) => el.value);
+    if (extensions.length) payload.extensions = extensions;
     await api("/api/tasks", {method: "POST", body: JSON.stringify(payload)});
     $("prompt").value = "";
     clearPendingImages();
@@ -604,6 +627,7 @@ $("prompt").addEventListener("keydown", (ev) => {
     scheduler = !!info.scheduler;
     $("schedules").hidden = !scheduler;
     setupModelPicker(info);
+    setupOptionalExtensions(info);
   } catch (e) { /* no scheduler info: keep the section hidden */ }
   refresh();
   setInterval(refresh, 3000);

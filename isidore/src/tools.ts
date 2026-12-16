@@ -32,12 +32,7 @@ import { ASKPASS_HELPER_NAME } from "./tool-cache.ts";
 import { validateCredentialEnvName } from "./credentials.ts";
 import { MAX_APPROVAL_TIMEOUT_S } from "./approvals.ts";
 import { newId, utcnow } from "./store.ts";
-import {
-  OPTIONAL_EXTENSIONS,
-  OPTIONAL_EXTENSION_NAMES,
-  isOptionalExtensionName,
-  type OptionalExtensionState,
-} from "./optional-extensions.ts";
+import { OPTIONAL_EXTENSIONS, OPTIONAL_EXTENSION_NAMES } from "./optional-extensions.ts";
 
 export type ToolKind = "mcp" | "command" | "extension";
 export type ToolScope = "task" | "conversation" | "global";
@@ -676,8 +671,6 @@ export class ToolRegistry {
   private readonly env: NodeJS.ProcessEnv;
   private readonly port?: number;
   private readonly indexes = new Map<string, ToolIndex>();
-  /** Optional built-in extension toggles: <root>/extensions.json. */
-  private readonly enabledExtensions = new Set<string>();
 
   constructor(root: string, env: NodeJS.ProcessEnv = process.env, port?: number) {
     this.root = root;
@@ -685,60 +678,6 @@ export class ToolRegistry {
     this.port = port;
     mkdirSync(this.root, { recursive: true });
     this.load();
-    this.loadExtensionSettings();
-  }
-
-  private extensionSettingsPath(): string {
-    return join(this.root, "extensions.json");
-  }
-
-  private loadExtensionSettings(): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(this.extensionSettingsPath(), "utf8"));
-    } catch {
-      return; // absent or corrupt: every optional extension stays disabled
-    }
-    const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as { enabled?: unknown }).enabled
-      : undefined;
-    if (!Array.isArray(raw)) return;
-    for (const name of raw) {
-      if (typeof name === "string" && isOptionalExtensionName(name)) this.enabledExtensions.add(name);
-    }
-  }
-
-  private saveExtensionSettings(next: ReadonlySet<string>): void {
-    const path = this.extensionSettingsPath();
-    const tmp = `${path}.tmp`;
-    const enabled = [...OPTIONAL_EXTENSIONS.map((extension) => extension.name)].filter((name) => next.has(name));
-    writeFileSync(tmp, JSON.stringify({ enabled }, null, 2), { mode: 0o600 });
-    renameSync(tmp, path);
-  }
-
-  /** Optional built-in extensions and their current enabled state (default off). */
-  listOptionalExtensions(): OptionalExtensionState[] {
-    return OPTIONAL_EXTENSIONS.map((extension) => ({
-      ...extension,
-      enabled: this.enabledExtensions.has(extension.name),
-    }));
-  }
-
-  isOptionalExtensionEnabled(name: string): boolean {
-    return this.enabledExtensions.has(name);
-  }
-
-  /** Persist an optional extension toggle. Returns the updated state, or null for an unknown name. */
-  setOptionalExtensionEnabled(name: string, enabled: boolean): OptionalExtensionState | null {
-    const definition = OPTIONAL_EXTENSIONS.find((extension) => extension.name === name);
-    if (!definition) return null;
-    const next = new Set(this.enabledExtensions);
-    if (enabled) next.add(name);
-    else next.delete(name);
-    this.saveExtensionSettings(next);
-    this.enabledExtensions.clear();
-    for (const value of next) this.enabledExtensions.add(value);
-    return { ...definition, enabled };
   }
 
   private load(): void {
@@ -1218,7 +1157,13 @@ export class ToolRegistry {
    * skipping later ones with a warning.
    */
   resolveFor(
-    opts: { rootId: string | null; taskId: string | null; inherited?: Array<{ id: string; version: number }> },
+    opts: {
+      rootId: string | null;
+      taskId: string | null;
+      inherited?: Array<{ id: string; version: number }>;
+      /** Optional built-in extensions enabled for THIS task/conversation. */
+      extensions?: readonly string[];
+    },
     warnings: string[] = [],
   ): ResolvedTool[] {
     const resolved: ResolvedTool[] = [];
@@ -1240,7 +1185,10 @@ export class ToolRegistry {
       seenNames.add(manifest.name);
       resolved.push({ manifest, cachePath: null });
     };
-    for (const manifest of builtinManifests(this.env, this.port, { enabledExtensions: this.enabledExtensions })) {
+    const enabledExtensions = new Set(
+      (opts.extensions ?? []).filter((name) => typeof name === "string" && OPTIONAL_EXTENSION_NAMES.has(name)),
+    );
+    for (const manifest of builtinManifests(this.env, this.port, { enabledExtensions })) {
       push(manifest);
     }
     const active = this.list().filter(

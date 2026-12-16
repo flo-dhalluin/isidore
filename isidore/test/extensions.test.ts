@@ -1,7 +1,9 @@
 /**
- * Optional built-in Pi extensions (subagent): disabled by default, human
- * toggled through the web UI/API, persisted across restarts, composed into
- * workers only when enabled, and the extension registers its `subagent` tool.
+ * Optional built-in Pi extensions (subagent): disabled by default, enabled per
+ * task/conversation (never globally), persisted on task records, composed into
+ * workers only for tasks that requested them, and toggled from the web UI/API
+ * per conversation. Also checks the extension's profile model defaults and
+ * per-call override validation.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,6 +15,7 @@ import { createApp } from "../src/server.ts";
 import { OPTIONAL_EXTENSIONS } from "../src/optional-extensions.ts";
 import { createSubagentExtension, SUBAGENT_PROFILES } from "../src/subagent-extension.ts";
 import { builtinManifests, ToolRegistry, type ToolInput } from "../src/tools.ts";
+import { TaskStore, createTask } from "../src/store.ts";
 import { DEFAULT_MODEL, MODEL_WHITELIST } from "../src/models.ts";
 import type { Settings } from "../src/config.ts";
 
@@ -51,10 +54,7 @@ function settingsFor(dir: string): Settings {
 
 type App = Awaited<ReturnType<typeof createApp>>["app"];
 
-async function makeTask(app: App, prompt: string): Promise<any> {
-  const created = await app.inject({ method: "POST", url: "/api/tasks", headers: adminAuth, payload: { prompt } });
-  assert.equal(created.statusCode, 202);
-  const id = created.json().id;
+async function waitForTerminal(app: App, id: string): Promise<any> {
   for (let i = 0; i < 250; i++) {
     const response = await app.inject({ method: "GET", url: `/api/tasks/${id}`, headers: adminAuth });
     const task = response.json();
@@ -64,22 +64,53 @@ async function makeTask(app: App, prompt: string): Promise<any> {
   throw new Error("task did not finish");
 }
 
-const workerRequest = (task: any): any => JSON.parse(readFileSync(join(task.workspace, "request.json"), "utf8"));
+async function makeTask(app: App, payload: Record<string, unknown> | string): Promise<any> {
+  const body = typeof payload === "string" ? { prompt: payload } : payload;
+  const created = await app.inject({ method: "POST", url: "/api/tasks", headers: adminAuth, payload: body });
+  assert.equal(created.statusCode, 202);
+  return waitForTerminal(app, created.json().id);
+}
 
-test("subagent is optional and disabled by default", () => {
+async function followup(app: App, id: string, payload: Record<string, unknown> | string): Promise<any> {
+  const body = typeof payload === "string" ? { prompt: payload } : payload;
+  const created = await app.inject({ method: "POST", url: `/api/tasks/${id}/followup`, headers: adminAuth, payload: body });
+  assert.equal(created.statusCode, 202);
+  return waitForTerminal(app, created.json().id);
+}
+
+const workerRequest = (task: any): any => JSON.parse(readFileSync(join(task.workspace, "request.json"), "utf8"));
+const hasSubagent = (task: any): boolean =>
+  workerRequest(task).tools.some((tool: any) => tool.manifest.id === "builtin:subagent");
+
+test("subagent is optional and disabled by default (per task, never global)", () => {
   const dir = mkdtempSync(join(tmpdir(), "isidore-extensions-"));
   try {
     const registry = new ToolRegistry(join(dir, "tools"), {});
-    const extensions = registry.listOptionalExtensions();
-    assert.equal(extensions.length, OPTIONAL_EXTENSIONS.length);
-    const subagent = extensions.find((extension) => extension.name === "subagent");
-    assert.ok(subagent);
-    assert.equal(subagent.enabled, false);
-    assert.equal(subagent.default_enabled, false);
-    assert.equal(subagent.tool, "subagent");
     // Disabled by default: no manifest in composed builtins or resolved tools.
     assert.ok(!builtinManifests({}).some((manifest) => manifest.id === "builtin:subagent"));
     assert.ok(!registry.resolveFor({ rootId: "t_a", taskId: "t_a-1" }).some((tool) => tool.manifest.id === "builtin:subagent"));
+    // Per-task opt-in only: another task without the flag stays disabled.
+    const enabled = registry.resolveFor({ rootId: "t_a", taskId: "t_a-1", extensions: ["subagent"] });
+    const subagent = enabled.find((tool) => tool.manifest.id === "builtin:subagent");
+    assert.ok(subagent);
+    assert.equal(subagent.manifest.kind, "extension");
+    assert.equal(subagent.manifest.status, "active");
+    assert.equal(subagent.manifest.scope, "global");
+    assert.equal(subagent.manifest.name, "subagent");
+    assert.ok(!registry.resolveFor({ rootId: "t_b", taskId: "t_b-1" }).some((tool) => tool.manifest.id === "builtin:subagent"));
+    // Unknown names are ignored at resolution.
+    assert.ok(
+      !registry
+        .resolveFor({ rootId: "t_a", taskId: "t_a-1", extensions: ["not-real"] })
+        .some((tool) => tool.manifest.id === "builtin:subagent"),
+    );
+    // Fresh tasks default to no extensions; persisted records normalize.
+    assert.deepEqual(createTask("plain").extensions, []);
+    const store = new TaskStore(join(dir, "tasks"));
+    const task = store.add(createTask("x", { extensions: ["subagent", "subagent", "bogus" as never] }));
+    assert.deepEqual(task.extensions, ["subagent"]);
+    assert.deepEqual(new TaskStore(join(dir, "tasks")).get(task.id)?.extensions, ["subagent"]);
+
     // A stored tool cannot claim the reserved subagent name even while disabled.
     const input: ToolInput = {
       name: "subagent",
@@ -97,81 +128,122 @@ test("subagent is optional and disabled by default", () => {
   }
 });
 
-test("enabling subagent persists and composes builtin:subagent for new workers only", async () => {
+test("extensions are requested per task and inherited per conversation", async () => {
   const dir = mkdtempSync(join(tmpdir(), "isidore-extensions-"));
   const settings = settingsFor(dir);
-  const { app, tokens } = await createApp(settings);
+  const { app } = await createApp(settings);
   try {
-    const before = await makeTask(app, "before");
-    assert.ok(!workerRequest(before).tools.some((tool: any) => tool.manifest.id === "builtin:subagent"));
-
-    const listed = await app.inject({ method: "GET", url: "/api/extensions", headers: adminAuth });
-    assert.equal(listed.statusCode, 200);
-    const subagent = listed.json().extensions.find((extension: any) => extension.name === "subagent");
-    assert.equal(subagent.enabled, false);
-
     const info = await app.inject({ method: "GET", url: "/api/info", headers: adminAuth });
-    assert.equal(info.json().extensions.subagent, false);
+    assert.equal(info.statusCode, 200);
+    const defs = info.json().optional_extensions;
+    assert.ok(Array.isArray(defs));
+    assert.equal(defs.find((ext: any) => ext.name === "subagent")?.default_enabled, false);
 
-    // Admin-only: no token and task tokens are rejected.
-    assert.equal((await app.inject({ method: "GET", url: "/api/extensions" })).statusCode, 401);
-    assert.equal((await app.inject({ method: "POST", url: "/api/extensions/subagent/enable" })).statusCode, 401);
-    const taskToken = tokens.issue(before);
-    assert.equal((await app.inject({ method: "GET", url: "/api/extensions", headers: bearer(taskToken) })).statusCode, 401);
-    assert.equal((await app.inject({ method: "POST", url: "/api/extensions/subagent/enable", headers: bearer(taskToken) })).statusCode, 401);
-    assert.equal((await app.inject({ method: "POST", url: "/api/extensions/nope/enable", headers: adminAuth })).statusCode, 404);
-    assert.equal((await app.inject({ method: "POST", url: "/api/extensions/subagent/disable", headers: adminAuth })).statusCode, 409);
+    const plain = await makeTask(app, "plain");
+    assert.deepEqual(plain.extensions, []);
+    assert.ok(!hasSubagent(plain));
 
-    const enabled = await app.inject({ method: "POST", url: "/api/extensions/subagent/enable", headers: adminAuth });
-    assert.equal(enabled.statusCode, 200);
-    assert.equal(enabled.json().extension.enabled, true);
-    // Already enabled => 409, consistent with tool enable/disable semantics.
-    assert.equal((await app.inject({ method: "POST", url: "/api/extensions/subagent/enable", headers: adminAuth })).statusCode, 409);
-    // The toggle is persisted under the service-only tool root.
-    const state = JSON.parse(readFileSync(join(settings.stateDir, "tools", "extensions.json"), "utf8"));
-    assert.deepEqual(state.enabled, ["subagent"]);
-
-    const after = await makeTask(app, "after");
-    const subagentEntry = workerRequest(after).tools.find((tool: any) => tool.manifest.id === "builtin:subagent");
-    assert.ok(subagentEntry, "enabled subagent manifest must reach the worker");
+    const enabled = await makeTask(app, { prompt: "with subagent", extensions: ["subagent"] });
+    assert.deepEqual(enabled.extensions, ["subagent"]);
+    const subagentEntry = workerRequest(enabled).tools.find((tool: any) => tool.manifest.id === "builtin:subagent");
+    assert.ok(subagentEntry, "requested subagent manifest must reach the worker");
     assert.equal(subagentEntry.manifest.kind, "extension");
     assert.equal(subagentEntry.manifest.status, "active");
-    assert.equal(subagentEntry.manifest.scope, "global");
-    assert.equal(subagentEntry.manifest.name, "subagent");
     assert.equal(subagentEntry.cachePath, null);
 
-    const infoAfter = await app.inject({ method: "GET", url: "/api/info", headers: adminAuth });
-    assert.equal(infoAfter.json().extensions.subagent, true);
+    // Another conversation is unaffected: the flag is not process-global.
+    const other = await makeTask(app, "other conversation");
+    assert.ok(!hasSubagent(other));
 
-    const disabled = await app.inject({ method: "POST", url: "/api/extensions/subagent/disable", headers: adminAuth });
-    assert.equal(disabled.statusCode, 200);
-    assert.equal(disabled.json().extension.enabled, false);
-    const off = await makeTask(app, "off");
-    assert.ok(!workerRequest(off).tools.some((tool: any) => tool.manifest.id === "builtin:subagent"));
+    // Follow-ups inherit the root conversation's extension snapshot.
+    const inherited = await followup(app, enabled.id, "follow up");
+    assert.deepEqual(inherited.extensions, ["subagent"]);
+    assert.ok(hasSubagent(inherited));
+
+    // Admin follow-up may override per turn; omitting it next turn restores inheritance.
+    const overridden = await followup(app, inherited.id, { prompt: "turn off", extensions: [] });
+    assert.deepEqual(overridden.extensions, []);
+    assert.ok(!hasSubagent(overridden));
+    const reinherited = await followup(app, overridden.id, "back on");
+    assert.deepEqual(reinherited.extensions, ["subagent"]);
+    assert.ok(hasSubagent(reinherited));
+
+    // Invalid extension lists are rejected at the API boundary.
+    const badUnknown = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "bad", extensions: ["nope"] },
+    });
+    assert.equal(badUnknown.statusCode, 400);
+    assert.match(badUnknown.json().error, /unknown optional extension/);
+    const badType = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "bad", extensions: "subagent" },
+    });
+    assert.equal(badType.statusCode, 400);
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("extension toggle survives a ToolRegistry reload and can be cleared", () => {
+test("conversation extension toggles are admin-only and affect future turns", async () => {
   const dir = mkdtempSync(join(tmpdir(), "isidore-extensions-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
   try {
-    const root = join(dir, "tools");
-    const first = new ToolRegistry(root, {});
-    const updated = first.setOptionalExtensionEnabled("subagent", true);
-    assert.equal(updated?.enabled, true);
-    assert.equal(first.isOptionalExtensionEnabled("subagent"), true);
-    assert.equal(first.setOptionalExtensionEnabled("unknown", true), null);
-    // New registry (service restart) reads the persisted flag.
-    const reloaded = new ToolRegistry(root, {});
-    assert.equal(reloaded.isOptionalExtensionEnabled("subagent"), true);
-    const resolved = reloaded.resolveFor({ rootId: "t_a", taskId: "t_a-1" });
-    assert.ok(resolved.some((tool) => tool.manifest.id === "builtin:subagent"));
-    // Corrupt/unreadable settings fall back to disabled instead of throwing.
-    writeFileSync(join(root, "extensions.json"), "{not json");
-    assert.equal(new ToolRegistry(root, {}).isOptionalExtensionEnabled("subagent"), false);
+    const root = await makeTask(app, "start");
+    const other = await makeTask(app, "other");
+    const taskToken = tokens.issue(root);
+
+    // Read follows conversation auth (task token can read its own only).
+    const listed = await app.inject({ method: "GET", url: `/api/tasks/${root.id}/extensions`, headers: adminAuth });
+    assert.equal(listed.statusCode, 200);
+    const initial = listed.json().extensions.find((ext: any) => ext.name === "subagent");
+    assert.equal(initial.enabled, false);
+    assert.equal(listed.json().extensions.length, OPTIONAL_EXTENSIONS.length);
+    assert.equal((await app.inject({ method: "GET", url: `/api/tasks/${root.id}/extensions`, headers: bearer(taskToken) })).statusCode, 200);
+    assert.equal((await app.inject({ method: "GET", url: `/api/tasks/${other.id}/extensions`, headers: bearer(taskToken) })).statusCode, 404);
+    assert.equal((await app.inject({ method: "GET", url: `/api/tasks/${root.id}/extensions` })).statusCode, 401);
+
+    // Mutations are admin-only (the human web UI), even for the conversation's own token.
+    for (const [url, headers] of [
+      [`/api/tasks/${root.id}/extensions/subagent/enable`, undefined],
+      [`/api/tasks/${root.id}/extensions/subagent/enable`, bearer(taskToken)],
+      [`/api/tasks/${root.id}/extensions/subagent/disable`, bearer(taskToken)],
+    ] as const) {
+      assert.equal((await app.inject({ method: "POST", url: url!, headers })).statusCode, 401);
+    }
+    assert.equal((await app.inject({ method: "POST", url: `/api/tasks/t_missing/extensions/subagent/enable`, headers: adminAuth })).statusCode, 404);
+    assert.equal((await app.inject({ method: "POST", url: `/api/tasks/${root.id}/extensions/nope/enable`, headers: adminAuth })).statusCode, 404);
+    assert.equal((await app.inject({ method: "POST", url: `/api/tasks/${root.id}/extensions/subagent/disable`, headers: adminAuth })).statusCode, 409);
+
+    const enabled = await app.inject({ method: "POST", url: `/api/tasks/${root.id}/extensions/subagent/enable`, headers: adminAuth });
+    assert.equal(enabled.statusCode, 200);
+    assert.equal(enabled.json().extension.enabled, true);
+    assert.equal((await app.inject({ method: "POST", url: `/api/tasks/${root.id}/extensions/subagent/enable`, headers: adminAuth })).statusCode, 409);
+    // Persisted on the conversation's root task record.
+    const raw = JSON.parse(readFileSync(join(settings.stateDir, "tasks", `${root.id}.json`), "utf8"));
+    assert.deepEqual(raw.extensions, ["subagent"]);
+
+    const after = await followup(app, root.id, "next turn");
+    assert.deepEqual(after.extensions, ["subagent"]);
+    assert.ok(hasSubagent(after));
+    // Other conversation remains unaffected.
+    assert.ok(!hasSubagent(other));
+    const otherFollowup = await followup(app, other.id, "still off");
+    assert.ok(!hasSubagent(otherFollowup));
+
+    const disabled = await app.inject({ method: "POST", url: `/api/tasks/${root.id}/extensions/subagent/disable`, headers: adminAuth });
+    assert.equal(disabled.statusCode, 200);
+    assert.equal(disabled.json().extension.enabled, false);
+    const off = await followup(app, after.id, "after disable");
+    assert.ok(!hasSubagent(off));
   } finally {
+    await app.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
