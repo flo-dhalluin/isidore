@@ -371,10 +371,33 @@ sudo systemctl reload nginx
 
 echo "-- Let's Encrypt (HTTP-01 over IPv6, webroot authenticator)"
 if [ ! -f "$LIVE/fullchain.pem" ]; then
-  sudo certbot certonly \
-      --webroot -w "$WEBROOT" \
-      -d "$DOMAIN" \
-      --non-interactive --agree-tos -m "$EMAIL"
+  # apt-get install certbot enables certbot.timer, which can immediately trigger
+  # certbot.service (`certbot -q renew`) in the background and hold the lock.
+  for _ in $(seq 1 30); do
+    if ! systemctl is-active --quiet certbot.service && ! pgrep -f '/usr/bin/certbot' >/dev/null 2>&1; then
+      break
+    fi
+    echo "   waiting for background certbot instance to finish..."
+    sleep 2
+  done
+
+  certbot_log=$(mktemp)
+  for attempt in 1 2 3; do
+    if sudo certbot certonly \
+        --webroot -w "$WEBROOT" \
+        -d "$DOMAIN" \
+        --non-interactive --agree-tos -m "$EMAIL" 2>&1 | tee "$certbot_log"; then
+      rm -f "$certbot_log"
+      break
+    fi
+    if [ "$attempt" -lt 3 ] && grep -q "Another instance of Certbot is already running" "$certbot_log"; then
+      echo "   certbot lock held, retrying in 5s..."
+      sleep 5
+      continue
+    fi
+    rm -f "$certbot_log"
+    exit 1
+  done
 else
   echo "   certificate already present, skipping issuance"
 fi

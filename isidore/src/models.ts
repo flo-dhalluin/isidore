@@ -9,6 +9,7 @@ export const MODEL_WHITELIST: readonly string[] = [
   "openrouter/deepseek/deepseek-flash-latest",
   "openrouter/google/gemma-4-26b-a4b-it",
   "openrouter/qwen/qwen4-max",
+  "openrouter/google/gemini-4-hydrogen"
 ];
 
 /** Built-in default model; must be one of MODEL_WHITELIST. */
