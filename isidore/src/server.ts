@@ -286,6 +286,7 @@ export async function createApp(
       max_workers: settings.maxWorkers,
       telegram: Boolean(settings.telegramToken),
       telegram_mode: bot?.mode ?? null,
+      extensions: Object.fromEntries(registry.listOptionalExtensions().map((extension) => [extension.name, extension.enabled])),
     };
   });
 

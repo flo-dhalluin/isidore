@@ -113,6 +113,10 @@ test("serves the UI, API and runs a task end to end", async () => {
     assert.match(toolsPage.body, /id="tools"/);
     assert.match(toolsPage.body, /tool registry/);
     assert.match(toolsPage.body, /\/api\/tools/);
+    // Optional extensions (subagent) are toggled from the tools page.
+    assert.match(toolsPage.body, /id="extensions"/);
+    assert.match(toolsPage.body, /\/api\/extensions/);
+    assert.match(toolsPage.body, /ext-enable/);
     // Like the other UI pages, no server-side data (token) is injected.
     assert.ok(!toolsPage.body.includes(ADMIN));
 
@@ -194,6 +198,8 @@ test("no token => 401 on every authenticated surface", async () => {
       ["GET", "/tasks/t_abc"],
       ["GET", "/tools"],
       ["GET", "/api/tools"],
+      ["GET", "/api/extensions"],
+      ["POST", "/api/extensions/subagent/enable"],
     ] as const) {
       const response = await app.inject({ method, url, payload: method === "POST" ? { prompt: "x" } : undefined });
       assert.equal(response.statusCode, 401, `${method} ${url}`);

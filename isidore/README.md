@@ -60,7 +60,10 @@ REST API:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/info` | feature flags (scheduler, telegram, model, model whitelist, `vision_models`) |
+| `GET` | `/api/info` | feature flags (scheduler, telegram, model, model whitelist, `vision_models`, optional `extensions`) |
+| `GET` | `/api/extensions` | list optional built-in extensions and their enabled state (admin-only) |
+| `POST` | `/api/extensions/{name}/enable` | enable an optional extension for new workers (admin-only) |
+| `POST` | `/api/extensions/{name}/disable` | disable an optional extension for new workers (admin-only) |
 | `GET` | `/api/auth/whoami` | caller identity: `{admin:true}` or `{task_id, root_id, origin}` |
 | `POST` | `/api/uploads?name=` | upload a binary image (PNG/JPEG/GIF/WebP, ≤8 MiB, admin-only) → 201 |
 | `POST` | `/api/files?name=&type=` | upload any file as a workspace attachment (≤50 MB, admin-only) → 201 |
@@ -136,6 +139,36 @@ Storage (service-only; the sandbox denies `/state/tools` to workers):
 /state/tools/<id>/<version>/               immutable: manifest.json + files/<name>
 /state/tool-cache/<root>/<id>/<version>/   per-conversation copies of command sources, mounted read-only
 ```
+
+### Optional extensions (sub-agent)
+
+The worker can load one opt-in built-in Pi extension, `subagent`. It is
+**disabled by default** and toggled by a human from the **optional extensions**
+panel on the `/tools` page (or the `/api/extensions/...` admin routes above).
+Only the enabled flag is persisted, at `<stateDir>/tools/extensions.json`
+(service-only); enabling/disabling affects new spawns, while running tasks keep
+their composed tool set. `/api/info` reports the current flags under
+`extensions`.
+
+When enabled, the worker composes a `builtin:subagent` manifest and loads an
+in-process extension that registers the `subagent` tool. Instead of spawning a
+nested `pi` CLI (which has no credentials because isidore keeps the OpenRouter
+key in memory, never in the worker env), each child is an SDK
+`createAgentSession()` inside the same worker: it shares the worker's in-memory
+`ModelRuntime`, uses an in-memory session (isolated context, no session-file
+bleed), an isolated resource loader (no recursive user extensions, skills,
+prompts or MCP servers), scrubbed bash env, and only the built-in coding tools
+allowed by its profile. Built-in profiles (each with a default model from the
+isidore whitelist): `worker` (default, full tools,
+`openrouter/qwen/qwen4-max`), `scout` (`openrouter/google/gemma-4-26b-a4b-it`),
+`planner` (`openrouter/deepseek/deepseek-flash-latest`) and `reviewer`
+(`openrouter/qwen/qwen4-max`) (the last three read-only). Modes: single
+`{agent?, task, model?}`, parallel `{tasks: [...]}` (max 8, 4 concurrent), or
+sequential `{chain: [...]}` with `{previous}` substitution. Each task/step may
+override its profile's model with `model` (must be in the isidore model
+whitelist); omitted, the profile default is used. Children run in the same
+workspace under the same Landlock sandbox, so enabling the extension increases
+model/tool usage but not filesystem/network reach.
 
 ### Authoring
 

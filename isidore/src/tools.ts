@@ -32,6 +32,12 @@ import { ASKPASS_HELPER_NAME } from "./tool-cache.ts";
 import { validateCredentialEnvName } from "./credentials.ts";
 import { MAX_APPROVAL_TIMEOUT_S } from "./approvals.ts";
 import { newId, utcnow } from "./store.ts";
+import {
+  OPTIONAL_EXTENSIONS,
+  OPTIONAL_EXTENSION_NAMES,
+  isOptionalExtensionName,
+  type OptionalExtensionState,
+} from "./optional-extensions.ts";
 
 export type ToolKind = "mcp" | "command" | "extension";
 export type ToolScope = "task" | "conversation" | "global";
@@ -150,6 +156,7 @@ export const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "codemode",
   "tool_search",
   "mcp",
+  "subagent",
 ]);
 
 /** Builtin names are reserved even when the corresponding URL is unset. */
@@ -162,6 +169,7 @@ const BUILTIN_NAMES: ReadonlySet<string> = new Set([
   "codemode",
   "tool_search",
   "mcp",
+  "subagent",
 ]);
 
 const NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -527,6 +535,8 @@ const FILES_DESCRIPTION =
   "Send files from this task's workspace to the user: send_file copies a file and adds a download link to the task view";
 const APPROVALS_DESCRIPTION =
   "Ask a human to approve a specific action before doing it: request_approval blocks until approved, denied or expired (default 120s, max 600s)";
+const SUBAGENT_DESCRIPTION =
+  "Optional Pi extension: the subagent tool delegates work to isolated child agents (single, parallel or chain) with built-in worker, scout, planner and reviewer profiles";
 /**
  * MCP client timeout for the approvals server. It must EXCEED the approval
  * cap, or Pi would abort the tool call before the service's own expiry.
@@ -548,9 +558,15 @@ function builtinProvenance(): ToolManifest["provenance"] {
  * /mcp/files. With neither URL nor port those entries are omitted (bare
  * dev/test environments).
  * The codemode/tool_search/mcp entries are informational — the worker already
- * loads those extensions through the SDK factories.
+ * loads those extensions through the SDK factories. Optional extensions
+ * (opt-in via the web UI) are included only when enabled, so a disabled one
+ * never reaches a worker's composed tool set.
  */
-export function builtinManifests(env: NodeJS.ProcessEnv, port?: number): ToolManifest[] {
+export function builtinManifests(
+  env: NodeJS.ProcessEnv,
+  port?: number,
+  opts: { enabledExtensions?: ReadonlySet<string> } = {},
+): ToolManifest[] {
   const manifests: ToolManifest[] = [];
   const browserUrl = env.PI_SANDBOX_BROWSER_URL;
   if (browserUrl) {
@@ -631,6 +647,11 @@ export function builtinManifests(env: NodeJS.ProcessEnv, port?: number): ToolMan
     ["tool_search", "Built into the worker (createToolSearchExtension): search and load deferred tools"],
     ["mcp", "Built into the worker (createMcpExtension): connects the registered MCP servers"],
   ];
+  for (const extension of OPTIONAL_EXTENSIONS) {
+    if (opts.enabledExtensions?.has(extension.name) && OPTIONAL_EXTENSION_NAMES.has(extension.name)) {
+      extensions.push([extension.name, extension.name === "subagent" ? SUBAGENT_DESCRIPTION : extension.description]);
+    }
+  }
   for (const [name, description] of extensions) {
     manifests.push({
       id: `builtin:${name}`,
@@ -655,6 +676,8 @@ export class ToolRegistry {
   private readonly env: NodeJS.ProcessEnv;
   private readonly port?: number;
   private readonly indexes = new Map<string, ToolIndex>();
+  /** Optional built-in extension toggles: <root>/extensions.json. */
+  private readonly enabledExtensions = new Set<string>();
 
   constructor(root: string, env: NodeJS.ProcessEnv = process.env, port?: number) {
     this.root = root;
@@ -662,6 +685,60 @@ export class ToolRegistry {
     this.port = port;
     mkdirSync(this.root, { recursive: true });
     this.load();
+    this.loadExtensionSettings();
+  }
+
+  private extensionSettingsPath(): string {
+    return join(this.root, "extensions.json");
+  }
+
+  private loadExtensionSettings(): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(this.extensionSettingsPath(), "utf8"));
+    } catch {
+      return; // absent or corrupt: every optional extension stays disabled
+    }
+    const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as { enabled?: unknown }).enabled
+      : undefined;
+    if (!Array.isArray(raw)) return;
+    for (const name of raw) {
+      if (typeof name === "string" && isOptionalExtensionName(name)) this.enabledExtensions.add(name);
+    }
+  }
+
+  private saveExtensionSettings(next: ReadonlySet<string>): void {
+    const path = this.extensionSettingsPath();
+    const tmp = `${path}.tmp`;
+    const enabled = [...OPTIONAL_EXTENSIONS.map((extension) => extension.name)].filter((name) => next.has(name));
+    writeFileSync(tmp, JSON.stringify({ enabled }, null, 2), { mode: 0o600 });
+    renameSync(tmp, path);
+  }
+
+  /** Optional built-in extensions and their current enabled state (default off). */
+  listOptionalExtensions(): OptionalExtensionState[] {
+    return OPTIONAL_EXTENSIONS.map((extension) => ({
+      ...extension,
+      enabled: this.enabledExtensions.has(extension.name),
+    }));
+  }
+
+  isOptionalExtensionEnabled(name: string): boolean {
+    return this.enabledExtensions.has(name);
+  }
+
+  /** Persist an optional extension toggle. Returns the updated state, or null for an unknown name. */
+  setOptionalExtensionEnabled(name: string, enabled: boolean): OptionalExtensionState | null {
+    const definition = OPTIONAL_EXTENSIONS.find((extension) => extension.name === name);
+    if (!definition) return null;
+    const next = new Set(this.enabledExtensions);
+    if (enabled) next.add(name);
+    else next.delete(name);
+    this.saveExtensionSettings(next);
+    this.enabledExtensions.clear();
+    for (const value of next) this.enabledExtensions.add(value);
+    return { ...definition, enabled };
   }
 
   private load(): void {
@@ -1163,7 +1240,7 @@ export class ToolRegistry {
       seenNames.add(manifest.name);
       resolved.push({ manifest, cachePath: null });
     };
-    for (const manifest of builtinManifests(this.env, this.port)) {
+    for (const manifest of builtinManifests(this.env, this.port, { enabledExtensions: this.enabledExtensions })) {
       push(manifest);
     }
     const active = this.list().filter(

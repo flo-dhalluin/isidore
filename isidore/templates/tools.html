@@ -82,6 +82,13 @@
   <p class="sub"><a id="back" href="/">&larr; tasks</a> &middot; tool registry &middot; <span id="count">0</span> tools
      &middot; approving is the only way a tool becomes global &middot; credentials are bound by a human to a reviewed version</p>
 
+  <section class="panel" id="extensions-panel">
+    <h2>optional extensions</h2>
+    <p class="hint">Built-in Pi extensions that stay off until enabled here. Toggling applies to new worker
+       spawns; running tasks keep the tool set they were started with.</p>
+    <div class="tools" id="extensions"><p class="empty">Loading…</p></div>
+  </section>
+
   <section class="panel" id="credentials">
     <h2>credentials &amp; config</h2>
     <p class="hint">Secrets are write-only after saving: the plaintext is never returned to this page or to the
@@ -567,8 +574,32 @@ function toolCard(entry, opts) {
   </article>`;
 }
 
-function render(tools, credentials, collections) {
+function renderExtensions(extensions) {
+  if (!extensions.length) {
+    $("extensions").innerHTML = '<p class="empty">No optional extensions.</p>';
+    return;
+  }
+  $("extensions").innerHTML = extensions.map((ext) => `
+    <article class="tool" data-extension="${esc(ext.name)}">
+      <header>
+        <span class="name">${esc(ext.title || ext.name)}</span>
+        <span class="id">${esc(ext.name)}</span>
+        <span class="badge">extension</span>
+        <span class="badge">tool: ${esc(ext.tool || ext.name)}</span>
+        <span class="status ${ext.enabled ? "active" : "disabled"}">${ext.enabled ? "active" : "disabled"}</span>
+      </header>
+      ${ext.description ? `<p class="desc">${esc(ext.description)}</p>` : ""}
+      <div class="actions">
+        ${ext.enabled
+          ? `<button class="ghost" data-act="ext-disable" data-name="${esc(ext.name)}">disable</button>`
+          : `<button data-act="ext-enable" data-name="${esc(ext.name)}">enable</button>`}
+      </div>
+    </article>`).join("");
+}
+
+function render(tools, credentials, collections, extensions) {
   $("count").textContent = tools.length;
+  renderExtensions(extensions || []);
   renderCredentials(credentials);
   // Group member tools under their collection card (one card per collection,
   // placed before the ungrouped cards). A tool whose collection_id is not in
@@ -729,6 +760,16 @@ function render(tools, credentials, collections) {
         b.disabled = false;
         return;
       }
+      if (act === "ext-enable" || act === "ext-disable") {
+        const name = b.dataset.name;
+        const verb = act === "ext-enable" ? "enable" : "disable";
+        if (!confirm(`${verb} optional extension "${name}"? It applies to new tasks.`)) return;
+        b.disabled = true;
+        try { await api("/api/extensions/" + encodeURIComponent(name) + "/" + verb, {method: "POST"}); }
+        catch (e) { alert(e.message); }
+        refresh(true);
+        return;
+      }
       if (act === "delete" && !confirm("Delete this tool, all its versions and every cached copy?")) return;
       b.disabled = true;
       try {
@@ -792,6 +833,7 @@ async function refresh(force) {
   const qs = params.toString();
   try {
     const tools = (await api("/api/tools" + (qs ? "?" + qs : ""))).tools || [];
+    const extensions = (await api("/api/extensions")).extensions || [];
     const credentials = (await api("/api/credentials")).credentials || [];
     credentialKeys = credentials.map((c) => c.key);
     const boundToolIds = new Set(credentials.flatMap((c) => (c.bound_to || []).map((b) => b.tool_id)));
@@ -829,13 +871,14 @@ async function refresh(force) {
     }));
     const sig = JSON.stringify({
       tools,
+      extensions,
       credentials,
       collections: shownCollections,
       collectionBindings: shownCollections.map((c) => collectionBindingCache.get(c.id) ?? null),
     });
     if (!force && sig === lastSig) return;
     lastSig = sig;
-    render(tools, credentials, collections);
+    render(tools, credentials, collections, extensions);
   } catch (e) { $("tools").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 
