@@ -96,3 +96,25 @@ test("create forwards reply_to only when set", async () => {
     globalThis.fetch = original;
   }
 });
+
+test("create forwards category only when truthy", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_url: any, init: any = {}) => {
+    bodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: "s_1" }), { status: 201, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new SchedulerClient("http://scheduler.test", "tok");
+    await client.create("p", { at: "+1h", category: "research" });
+    await client.create("q", { at: "+1h" });
+    await client.create("r", { at: "+1h", category: null });
+    await client.create("s", { at: "+1h", category: "" });
+    assert.equal(bodies[0].category, "research");
+    assert.equal(bodies[1].category, undefined);
+    assert.equal(bodies[2].category, undefined);
+    assert.equal(bodies[3].category, undefined);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

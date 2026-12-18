@@ -120,6 +120,9 @@ class Schedule:
     # tool calls and admin REST requests carrying X-Isidore-Conversation-Id.
     # Additive: legacy records load as None and are invisible to task tokens.
     conversation_id: str | None = None
+    # Optional task category passed through to isidore when this schedule fires.
+    # Additive: legacy records load as None and fire as before.
+    category: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -287,6 +290,7 @@ class Scheduler:
                 # (pinned at spawn by isidore). Legacy schedules carry None;
                 # the client only forwards truthy values, so they fire as before.
                 conversation_id=schedule.conversation_id,
+                category=schedule.category,
             )
         except Exception as exc:  # noqa: BLE001 - keep the scheduler alive
             schedule.last_error = str(exc)

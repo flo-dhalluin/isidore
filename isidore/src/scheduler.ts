@@ -80,6 +80,7 @@ export class SchedulerClient {
       model?: string | null;
       origin?: string;
       reply_to?: string | null;
+      category?: string | null;
     } = {},
     conversationId?: string | null,
   ): Promise<Record<string, unknown>> {
@@ -91,6 +92,7 @@ export class SchedulerClient {
     // Mirrors the MCP schedule_task reply_to so REST-created schedules route
     // their results the same way; the scheduler only honors telegram: values.
     if (options.reply_to) payload.reply_to = options.reply_to;
+    if (options.category) payload.category = options.category;
     return (await this.request("POST", "/api/schedules", payload, conversationId)) as Record<string, unknown>;
   }
 

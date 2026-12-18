@@ -14,3 +14,22 @@ export const MODEL_WHITELIST: readonly string[] = [
 
 /** Built-in default model; must be one of MODEL_WHITELIST. */
 export const DEFAULT_MODEL: string = MODEL_WHITELIST[0];
+
+/**
+ * Built-in decision-model whitelist for the task-category classifier.
+ *
+ * Decision models are intentionally kept out of MODEL_WHITELIST so they never
+ * appear in the UI agent-model dropdown or get selected for task execution.
+ */
+export const DECISION_MODEL_WHITELIST: readonly string[] = [
+  "nvidia/nemotron-3.5-decision-8b",
+  "nvidia/nemotron-3.5-decision-8b:free"
+];
+
+/** Built-in default classifier decision model. */
+export const DEFAULT_DECISION_MODEL: string = DECISION_MODEL_WHITELIST[0];
+
+/** True when `model` is a supported decision model for task classification. */
+export function isDecisionModel(model: string): boolean {
+  return DECISION_MODEL_WHITELIST.includes(model);
+}

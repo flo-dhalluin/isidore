@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { CategorySource } from "./categories.ts";
 import { normalizeOptionalExtensions } from "./optional-extensions.ts";
 
 export type Status = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timeout";
@@ -66,6 +67,14 @@ export interface Task {
   error: string | null;
   origin: string;
   model: string | null;
+  /** Selected task category id, or null when categories are off / not yet assigned. */
+  category: string | null;
+  /** How the current category was chosen; null when unset. */
+  category_source: CategorySource | null;
+  /** Candidate category awaiting hysteresis before switching (Wave 2/3). */
+  category_candidate?: string | null;
+  /** Consecutive classifier votes for category_candidate (Wave 2/3). */
+  category_streak?: number;
   schedule_id: string | null;
   parent_id: string | null;
   thread_id: string | null;
@@ -139,6 +148,10 @@ export function createTask(prompt: string, overrides: Partial<Task> = {}): Task 
     error: null,
     origin: "web",
     model: null,
+    category: null,
+    category_source: null,
+    category_candidate: null,
+    category_streak: 0,
     schedule_id: null,
     parent_id: null,
     thread_id: null,
@@ -168,6 +181,10 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "error",
   "origin",
   "model",
+  "category",
+  "category_source",
+  "category_candidate",
+  "category_streak",
   "schedule_id",
   "parent_id",
   "thread_id",
@@ -181,6 +198,8 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "warnings",
 ]);
 
+const CATEGORY_SOURCES: ReadonlySet<string> = new Set(["user", "classifier", "default", "inherited"]);
+
 function fromDict(data: Record<string, unknown>): Task {
   const task = createTask(String(data.prompt ?? ""));
   const target = task as unknown as Record<string, unknown>;
@@ -193,6 +212,19 @@ function fromDict(data: Record<string, unknown>): Task {
   if (!Array.isArray(task.uploads)) task.uploads = [];
   if (!Array.isArray(task.tool_calls)) task.tool_calls = [];
   if (!Array.isArray(task.warnings)) task.warnings = [];
+  // Category fields are also sanitized so corrupt types cannot leak into
+  // routing logic or API responses.
+  task.category = typeof task.category === "string" ? task.category : null;
+  task.category_candidate =
+    typeof task.category_candidate === "string" ? task.category_candidate : null;
+  task.category_source =
+    typeof task.category_source === "string" && CATEGORY_SOURCES.has(task.category_source)
+      ? (task.category_source as CategorySource)
+      : null;
+  task.category_streak =
+    typeof task.category_streak === "number" && Number.isFinite(task.category_streak)
+      ? task.category_streak
+      : 0;
   task.extensions = normalizeOptionalExtensions(task.extensions);
   return task;
 }

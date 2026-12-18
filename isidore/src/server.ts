@@ -5,16 +5,17 @@ import { artifactPath, contentDisposition, removeConversationArtifacts } from ".
 import { deny, resolveAuth } from "./auth.ts";
 import { artifactsDir, generateAdminToken, tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, writeAdminToken, type Settings } from "./config.ts";
 import { ApprovalStore } from "./approvals.ts";
+import { findCategory, type CategoriesConfig, type CategoryDef, type CategorySource } from "./categories.ts";
 import { registerApprovalsApi } from "./approvals-api.ts";
 import { registerApprovalsMcp } from "./approvals-mcp.ts";
 import { CollectionRegistry } from "./collections.ts";
 import { CredentialStore } from "./credentials.ts";
 import { MAX_FILE_BYTES, MAX_FILES_PER_TURN, MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
 import { ModelCapabilities } from "./model-capabilities.ts";
-import { Runner } from "./runner.ts";
+import { Runner, type ClassifierFn } from "./runner.ts";
 import { SchedulerClient } from "./scheduler.ts";
 import { TelegramBot } from "./telegram.ts";
-import { TaskStore, isDone, newId, publicTask, rootId, type Upload } from "./store.ts";
+import { TaskStore, isDone, newId, publicTask, rootId, type Task, type Upload } from "./store.ts";
 import { readTemplateAsset, renderTemplate } from "./templates.ts";
 import { TokenRegistry } from "./tokens.ts";
 import { ToolRegistry } from "./tools.ts";
@@ -70,6 +71,36 @@ function parseUploadIds(raw: unknown, maxCount = MAX_UPLOADS_PER_TURN, label = "
 
 export interface CreateAppOptions {
   capabilities?: ModelCapabilities;
+  classifier?: ClassifierFn;
+}
+
+type CategorySummary = Pick<CategoryDef, "id" | "description" | "model" | "thinking_level"> & {
+  tools: CategoryDef["tools"];
+};
+
+function categorySummary(category: CategoryDef): CategorySummary {
+  const tools: CategoryDef["tools"] =
+    category.tools.allow === "*"
+      ? { allow: "*", ...(category.tools.deny ? { deny: [...category.tools.deny] } : {}) }
+      : { allow: [...category.tools.allow], ...(category.tools.deny ? { deny: [...category.tools.deny] } : {}) };
+  return {
+    id: category.id,
+    description: category.description,
+    model: category.model,
+    thinking_level: category.thinking_level,
+    tools,
+  };
+}
+
+function validateRequestedCategory(
+  config: CategoriesConfig | null,
+  raw: unknown,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false, error: "category must be a string" };
+  if (!config) return { ok: false, error: "categories are disabled" };
+  if (!findCategory(config, raw)) return { ok: false, error: `unknown category: ${raw}` };
+  return { ok: true, value: raw };
 }
 
 export async function createApp(
@@ -128,10 +159,23 @@ export async function createApp(
   if (!options.capabilities) {
     void capabilities.refresh();
   }
+  const categoriesConfig = settings.categories ?? null;
+  const categoriesSummary = categoriesConfig ? categoriesConfig.categories.map(categorySummary) : [];
+  const categoryDef = (id: string | null | undefined): CategoryDef | undefined => {
+    if (!categoriesConfig || !id) return undefined;
+    return findCategory(categoriesConfig, id);
+  };
+  const conversationCategory = (root: string): string | null => {
+    const turns = store.thread(root);
+    for (let index = turns.length - 1; index >= 0; index--) {
+      if (turns[index].category) return turns[index].category;
+    }
+    return null;
+  };
   const scheduler = new SchedulerClient(settings.schedulerUrl, settings.schedulerToken, undefined, settings.schedulerTokenFile);
   let bot: TelegramBot | null = null;
 
-  const runner = new Runner({
+  const runnerOptions = {
     store,
     workspaceRoot: workspacesDir(settings),
     workerScript: settings.workerScript,
@@ -140,7 +184,7 @@ export async function createApp(
     timeout: settings.timeout,
     model: settings.model,
     mode: settings.piMode,
-    onChange: (task) => bot?.notify(task),
+    onChange: (task: Task) => bot?.notify(task),
     tokens,
     sandboxBin: settings.sandboxBin,
     unsafeNoSandbox: settings.unsafeNoSandbox,
@@ -150,13 +194,18 @@ export async function createApp(
     uploadsRoot,
     credentials,
     collections,
+    // Category definitions (null when disabled) and dynamic vision capabilities.
+    categories: settings.categories ?? null,
+    capabilities,
     // Loopback base for the MCP credential proxy (Phase 1b) and the worker's
     // declarative approval gate: bound MCP tools' urls are rewritten to this
     // app so the worker never holds the real upstream URL or credential
     // headers, and approval requests never leave the box.
     mcpProxyBaseUrl: `http://127.0.0.1:${settings.port}`,
     approvals,
-  });
+    ...(options.classifier ? { classifier: options.classifier } : {}),
+  };
+  const runner = new Runner(runnerOptions);
 
   if (settings.telegramToken) {
     bot = new TelegramBot(settings.telegramToken, runner, store, settings.telegramChats, {
@@ -308,6 +357,19 @@ export async function createApp(
       telegram: Boolean(settings.telegramToken),
       telegram_mode: bot?.mode ?? null,
       optional_extensions: OPTIONAL_EXTENSIONS,
+      categories: categoriesSummary,
+      categories_enabled: Boolean(categoriesConfig),
+      default_category: categoriesConfig?.default_category ?? null,
+    };
+  });
+
+  app.get("/api/categories", async (request, reply) => {
+    const auth = resolveAuth(request, adminToken, tokens);
+    if (!auth) return deny(reply);
+    return {
+      enabled: Boolean(categoriesConfig),
+      default_category: categoriesConfig?.default_category ?? null,
+      categories: categoriesSummary,
     };
   });
 
@@ -423,21 +485,31 @@ export async function createApp(
       if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
       throw error;
     }
-    if (uploadIds.length > 0) {
-      await capabilities.ensureFresh();
-      const effectiveModel = model ?? settings.model;
-      const vision = capabilities.supportsVision(effectiveModel);
-      if (vision === false) {
-        return reply.code(400).send({ error: `model does not support image inputs: ${effectiveModel}` });
-      }
-      if (vision === null) {
-        return reply.code(503).send({ error: "model vision capabilities unavailable; cannot verify vision support" });
-      }
-    }
+    const parsedCategory = validateRequestedCategory(categoriesConfig, body.category);
+    if (!parsedCategory.ok) return reply.code(400).send({ error: parsedCategory.error });
+    const requestedCategory = parsedCategory.value;
     if (auth.kind === "task") {
       // A task can only spawn a follow-up turn of its own conversation; body
-      // origin/schedule_id/parent fields are ignored.
+      // origin/schedule_id/parent fields are ignored. Body category_source is
+      // never accepted: category provenance is assigned by the server. A
+      // same-thread followup with no explicit category is left null so the
+      // runner's reclassify policy (first-turn/every-turn/every-n-turns) runs
+      // against the thread; parent category is only an early vision hint.
+      const category = requestedCategory;
+      const categorySource: CategorySource | null = requestedCategory ? "user" : null;
       let uploads: Upload[] = [];
+      if (uploadIds.length > 0) {
+        await capabilities.ensureFresh();
+        const visionHint = category ?? conversationCategory(auth.scope.rootId);
+        const effectiveModel = model ?? categoryDef(visionHint)?.model ?? settings.model;
+        const vision = capabilities.supportsVision(effectiveModel);
+        if (vision === false) {
+          return reply.code(400).send({ error: `model does not support image inputs: ${effectiveModel}` });
+        }
+        if (vision === null) {
+          return reply.code(503).send({ error: "model vision capabilities unavailable; cannot verify vision support" });
+        }
+      }
       if (uploadIds.length > 0 || fileIds.length > 0) {
         const existing = store.thread(auth.scope.rootId).flatMap((t) => (Array.isArray(t.uploads) ? t.uploads : []));
         try {
@@ -461,6 +533,8 @@ export async function createApp(
         origin: auth.scope.origin,
         model,
         uploads,
+        category,
+        category_source: categorySource,
         // Body extensions are ignored for task-token follow-ups; the
         // conversation's human-controlled setting is inherited.
         extensions: conversationExtensions(auth.scope.rootId),
@@ -476,6 +550,26 @@ export async function createApp(
       conversationId = String(body.conversation_id);
       if (store.thread(conversationId).length === 0) {
         return reply.code(404).send({ error: `unknown conversation: ${conversationId}` });
+      }
+    }
+    let category = requestedCategory;
+    let categorySource: CategorySource | null = requestedCategory ? "user" : null;
+    if (!category && conversationId !== null) {
+      const inherited = conversationCategory(conversationId);
+      if (inherited) {
+        category = inherited;
+        categorySource = "inherited";
+      }
+    }
+    if (uploadIds.length > 0) {
+      await capabilities.ensureFresh();
+      const effectiveModel = model ?? categoryDef(category)?.model ?? settings.model;
+      const vision = capabilities.supportsVision(effectiveModel);
+      if (vision === false) {
+        return reply.code(400).send({ error: `model does not support image inputs: ${effectiveModel}` });
+      }
+      if (vision === null) {
+        return reply.code(503).send({ error: "model vision capabilities unavailable; cannot verify vision support" });
       }
     }
     const taskId = newId();
@@ -497,6 +591,8 @@ export async function createApp(
       origin: String(body.origin ?? "web"),
       schedule_id: body.schedule_id ? String(body.schedule_id) : null,
       uploads,
+      category,
+      category_source: categorySource,
       extensions: requestedExtensions ?? (conversationId !== null ? conversationExtensions(conversationId) : []),
       ...(conversationId !== null
         ? { inherited_from: conversationId, inherited_tools: registry.snapshotConversation(conversationId) }
@@ -731,6 +827,13 @@ export async function createApp(
       if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
       requestedExtensions = parsed.value;
     }
+    const parsedCategory = validateRequestedCategory(categoriesConfig, body.category);
+    if (!parsedCategory.ok) return reply.code(400).send({ error: parsedCategory.error });
+    const root = rootId(parent);
+    // Same-thread followup: no explicit category stays null so the runner's
+    // reclassify policy runs; parent/root category is only an early vision hint.
+    const category: string | null = parsedCategory.value;
+    const categorySource: CategorySource | null = category ? "user" : null;
     let uploadIds: string[];
     let fileIds: string[];
     try {
@@ -747,7 +850,8 @@ export async function createApp(
     if (uploadIds.length > 0 || fileIds.length > 0) {
       if (uploadIds.length > 0) {
         await capabilities.ensureFresh();
-        const effectiveModel = chosenModel ?? settings.model;
+        const visionHint = category ?? parent.category ?? store.get(root)?.category ?? null;
+        const effectiveModel = chosenModel ?? categoryDef(visionHint)?.model ?? settings.model;
         const vision = capabilities.supportsVision(effectiveModel);
         if (vision === false) {
           return reply.code(400).send({ error: `model does not support image inputs: ${effectiveModel}` });
@@ -772,13 +876,14 @@ export async function createApp(
         throw error;
       }
     }
-    const root = rootId(parent);
     const task = runner.create(prompt, {
       parent_id: parent.id,
       thread_id: root,
       model: chosenModel,
       origin: parent.origin,
       uploads,
+      category,
+      category_source: categorySource,
       // Task tokens ignore body extensions; admins may override per turn,
       // otherwise the conversation's root setting is inherited.
       extensions:
@@ -835,6 +940,8 @@ export async function createApp(
     if (model && !modelAllowed(model)) {
       return reply.code(400).send({ error: `model not allowed: ${model}` });
     }
+    const parsedCategory = validateRequestedCategory(categoriesConfig, body.category);
+    if (!parsedCategory.ok) return reply.code(400).send({ error: parsedCategory.error });
     const conversationId = auth.kind === "task" ? auth.scope.rootId : null;
     // A task-created schedule reports its results back to the task's origin
     // (e.g. a Telegram chat), just like the MCP schedule_task path. The origin
@@ -849,6 +956,7 @@ export async function createApp(
           every: (body.every as string | number | undefined) ?? null,
           model,
           reply_to: replyTo,
+          category: parsedCategory.value,
         },
         conversationId,
       );

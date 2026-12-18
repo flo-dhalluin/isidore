@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import tempfile
 import unittest
@@ -181,6 +182,39 @@ class SchedulerTest(unittest.TestCase):
             schedule.enabled = False
             store.update(schedule)
             self.assertEqual(store.due(), [])
+
+    def test_category_persistence_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, scheduler = self.make(tmp)
+            with_category = scheduler.add_interval("p", "1h", category="research")
+            without_category = scheduler.add_interval("q", "1h")
+            reloaded = ScheduleStore(tmp)
+            self.assertEqual(reloaded.get(with_category.id).category, "research")
+            self.assertIsNone(reloaded.get(without_category.id).category)
+
+    def test_legacy_record_without_category_defaults_to_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ScheduleStore(tmp)
+            schedule = store.add(Schedule(prompt="p"))
+            data = schedule.to_dict()
+            del data["category"]  # simulate a pre-category record
+            (Path(tmp) / "schedules.json").write_text(json.dumps({"schedules": [data]}))
+            self.assertIsNone(ScheduleStore(tmp).get(schedule.id).category)
+
+    def test_fire_passes_category(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                spawner = FakeSpawner()
+                _, scheduler = self.make(tmp, spawner)
+                past = utcnow() - timedelta(seconds=1)
+                scheduler.add_once("p", past, category="research")
+                scheduler.add_once("q", past)
+                await scheduler.tick_once()
+                by_prompt = {prompt: kwargs for prompt, kwargs in spawner.calls}
+                self.assertEqual(by_prompt["p"]["category"], "research")
+                self.assertIsNone(by_prompt["q"]["category"])
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":
