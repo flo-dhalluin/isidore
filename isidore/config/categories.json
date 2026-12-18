@@ -2,7 +2,7 @@
   "version": 1,
   "default_category": "basic-agentic",
   "classifier": {
-    "model": "openrouter/google/gemma-4-26b-a4b-it",
+    "model": "nvidia/nemotron-3.5-decision-8b",
     "timeout_ms": 8000,
     "max_context_chars": 4000,
     "reclassify": "every-turn",

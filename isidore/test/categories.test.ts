@@ -12,7 +12,11 @@ import {
   type CategoriesConfig,
   type CategoryDef,
 } from "../src/categories.ts";
-import { MODEL_WHITELIST } from "../src/models.ts";
+import {
+  DECISION_MODEL_WHITELIST,
+  DEFAULT_DECISION_MODEL,
+  MODEL_WHITELIST,
+} from "../src/models.ts";
 import { TaskStore, createTask } from "../src/store.ts";
 import type { ResolvedTool } from "../src/tools.ts";
 
@@ -58,7 +62,8 @@ test("default repo categories.json parses and matches the brief example", () => 
     config.categories.map((category) => category.id),
     ["question", "basic-agentic", "plan-research", "complex-coordination"],
   );
-  assert.equal(config.classifier.model, "openrouter/google/gemma-4-26b-a4b-it");
+  assert.equal(config.classifier.model, "nvidia/nemotron-3.5-decision-8b");
+  assert.equal(config.classifier.model, DEFAULT_DECISION_MODEL);
   assert.equal(config.classifier.reclassify, "every-turn");
   assert.equal(config.classifier.n_turns, 3);
   assert.equal(config.classifier.switch_threshold, 0.7);
@@ -114,6 +119,11 @@ test("parseCategoriesConfig validates version, ids, defaults, models, thinking l
       (raw) => (raw.categories[0].model = "not-a-model"),
       /not in the built-in model whitelist/,
     ],
+    [
+      "decision model rejected for category model",
+      (raw) => (raw.categories[0].model = DEFAULT_DECISION_MODEL),
+      /not in the built-in model whitelist/,
+    ],
     ["invalid thinking level", (raw) => (raw.categories[0].thinking_level = "turbo"), /thinking_level/],
     ["invalid reclassify", (raw) => (raw.classifier.reclassify = "sometimes"), /reclassify/],
     ["invalid threshold", (raw) => (raw.classifier.switch_threshold = 1.5), /switch_threshold/],
@@ -151,6 +161,17 @@ test("parseCategoriesConfig validates version, ids, defaults, models, thinking l
     if (name !== "non-object") mutate(raw);
     assert.throws(() => parseCategoriesConfig(raw), pattern, name);
   }
+});
+
+test("classifier accepts decision models from DECISION_MODEL_WHITELIST only", () => {
+  for (const model of DECISION_MODEL_WHITELIST) {
+    const raw = baseConfig();
+    raw.classifier.model = model;
+    const config = parseCategoriesConfig(raw);
+    assert.equal(config.classifier.model, model);
+  }
+  assert.equal(DEFAULT_DECISION_MODEL, "nvidia/nemotron-3.5-decision-8b");
+  assert.equal(MODEL_WHITELIST.includes(DEFAULT_DECISION_MODEL), false);
 });
 
 test("parseCategoriesConfig accepts an empty allow list as approvals-only", () => {

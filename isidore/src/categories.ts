@@ -5,7 +5,11 @@
  */
 
 import { readFileSync } from "node:fs";
-import { MODEL_WHITELIST } from "./models.ts";
+import {
+  DECISION_MODEL_WHITELIST,
+  DEFAULT_DECISION_MODEL,
+  MODEL_WHITELIST,
+} from "./models.ts";
 import type { ResolvedTool } from "./tools.ts";
 
 export type CategorySource = "user" | "classifier" | "default" | "inherited";
@@ -41,6 +45,15 @@ export interface CategoriesConfig {
   classifier: ClassifierConfig;
   categories: CategoryDef[];
 }
+
+export const DEFAULT_CLASSIFIER: ClassifierConfig = {
+  model: DEFAULT_DECISION_MODEL,
+  timeout_ms: 8000,
+  max_context_chars: 4000,
+  reclassify: "every-turn",
+  n_turns: 3,
+  switch_threshold: 0.7,
+};
 
 const CATEGORY_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const TOOL_NAME_RE = /^(?:builtin:)?[a-z][a-z0-9_-]{0,63}$/;
@@ -83,15 +96,25 @@ function requireNonEmptyString(value: unknown, label: string): string {
   return value;
 }
 
-function validateModel(value: unknown, label: string): string {
+function validateModel(
+  value: unknown,
+  label: string,
+  allowedModels: readonly string[] = MODEL_WHITELIST,
+  whitelistName = "MODEL_WHITELIST",
+): string {
   if (typeof value !== "string" || value === "") {
     throw new Error(`${label} must be a non-empty model id`);
   }
-  if (!MODEL_WHITELIST.includes(value)) {
-    throw new Error(`${label} "${value}" is not in the built-in model whitelist (MODEL_WHITELIST)`);
+  if (!allowedModels.includes(value)) {
+    throw new Error(`${label} "${value}" is not in the built-in model whitelist (${whitelistName})`);
   }
   return value;
 }
+
+const CLASSIFIER_MODEL_WHITELIST: readonly string[] = [
+  ...MODEL_WHITELIST,
+  ...DECISION_MODEL_WHITELIST,
+];
 
 function parseNumber(
   value: unknown,
@@ -149,7 +172,12 @@ function parseToolFilter(value: unknown, label: string): CategoryToolFilter {
 function parseClassifier(value: unknown): ClassifierConfig {
   if (!isObject(value)) throw new Error("classifier must be an object");
   assertKnownKeys(value, CLASSIFIER_KEYS, "classifier");
-  const model = validateModel(value.model, "classifier.model");
+  const model = validateModel(
+    value.model,
+    "classifier.model",
+    CLASSIFIER_MODEL_WHITELIST,
+    "MODEL_WHITELIST or DECISION_MODEL_WHITELIST",
+  );
   const timeout_ms = parseNumber(value.timeout_ms, 8000, "classifier.timeout_ms", { integer: true, positive: true });
   const max_context_chars = parseNumber(
     value.max_context_chars,
