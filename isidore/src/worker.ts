@@ -75,6 +75,10 @@ interface WorkerRequest {
   taskToken?: string | null;
   /** Task origin, delivered via stdin (never the exec env). */
   taskOrigin?: string | null;
+  /** Additional system-prompt sections (category prompt_append). */
+  appendSystemPrompt?: string[];
+  /** Selected task category id (for the additive category JSONL event). */
+  category?: string | null;
 }
 
 /** Mirror the CLI's JSON-mode transformation: strip cumulative snapshots. */
@@ -142,6 +146,10 @@ async function main(): Promise<number> {
   // BEFORE any tool/MCP client is constructed.
   configureWorkerHttpDispatcher();
   const request = await readRequest();
+  if (request.category) {
+    // Additive JSONL event: report the category selected by the runner.
+    process.stdout.write(`${JSON.stringify({ type: "category", id: request.category })}\n`);
+  }
   const cwd = process.cwd();
   const agentDir = getAgentDir();
   const sessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
@@ -200,6 +208,20 @@ async function main(): Promise<number> {
   // servers. Human-authored extension tools (kind extension with an entry and
   // a tool-cache copy) load as regular extension modules.
   const tools = request.tools ?? [];
+  // When the runner supplied a composed tool set, a category filter may have
+  // removed built-in extensions; do not load codemode/tool_search unless they
+  // survived in request.tools. When request.tools is absent (direct/dev
+  // invocation) keep the legacy behaviour and load both.
+  const toolsProvided = Array.isArray(request.tools);
+  const hasResolvedTool = (name: string): boolean =>
+    tools.some(
+      (tool) =>
+        tool.manifest.name === name ||
+        tool.manifest.id === name ||
+        tool.manifest.id === `builtin:${name}`,
+    );
+  const codemodeEnabled = !toolsProvided || hasResolvedTool("codemode");
+  const toolSearchEnabled = !toolsProvided || hasResolvedTool("tool_search");
   // Optional sub-agent extension: present (and active) only when a human
   // enabled it through the web UI; disabled by default. Its factory shares
   // this worker's ModelRuntime so child sessions reuse the in-memory key
@@ -259,9 +281,10 @@ async function main(): Promise<number> {
     cwd,
     agentDir,
     additionalExtensionPaths,
+    appendSystemPrompt: request.appendSystemPrompt,
     extensionFactories: [
-      createCodemodeExtension(),
-      createToolSearchExtension(),
+      ...(codemodeEnabled ? [createCodemodeExtension()] : []),
+      ...(toolSearchEnabled ? [createToolSearchExtension()] : []),
       createMcpExtension({ loadConfig: () => ({ servers: [], errors: [] }) }),
       (pi) => {
         pi.registerTool(

@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CredentialStore } from "../src/credentials.ts";
 import { CollectionRegistry } from "../src/collections.ts";
-import { Runner, buildSandboxArgs, buildWorkerRequest, prepareAgentDir, summariseEvent, withAttachedFilesNote } from "../src/runner.ts";
+import { Runner, buildSandboxArgs, buildWorkerRequest, prepareAgentDir, summariseEvent, withAttachedFilesNote, type ClassifierFn } from "../src/runner.ts";
+import type { CategoriesConfig } from "../src/categories.ts";
+import { buildHistoryExcerpt, type HistoryTurn } from "../src/classifier.ts";
+import { ModelCapabilities } from "../src/model-capabilities.ts";
+import { MODEL_WHITELIST } from "../src/models.ts";
 import { TaskStore, createTask } from "../src/store.ts";
 import { TokenRegistry } from "../src/tokens.ts";
-import { ToolRegistry, type ResolvedTool } from "../src/tools.ts";
+import { builtinManifests, ToolRegistry, type ResolvedTool } from "../src/tools.ts";
 import { uploadPath } from "../src/uploads.ts";
 
 const SANDBOX_BIN = join(import.meta.dirname, "..", "sandbox", "isidore-sandbox");
@@ -1988,4 +1994,945 @@ test("withAttachedFilesNote annotates the prompt with workspace paths", () => {
   assert.ok(noted.includes("- uploads/data.csv (text/csv, 8 bytes)"));
   assert.ok(noted.includes("- uploads/book-u_abcdef012345.xlsx (application/octet-stream, 4 bytes)"));
   assert.ok(withAttachedFilesNote("x", [files[0]]).includes("1 file"));
+});
+
+
+// --- Wave 2: category dispatch, vision gating, tool filtering ---
+
+function categoriesConfig(overrides: Partial<CategoriesConfig> = {}): CategoriesConfig {
+  return {
+    version: 1,
+    default_category: "basic-agentic",
+    classifier: {
+      model: MODEL_WHITELIST[1],
+      timeout_ms: 8000,
+      max_context_chars: 4000,
+      reclassify: "every-turn",
+      n_turns: 3,
+      switch_threshold: 0.7,
+    },
+    categories: [
+      {
+        id: "question",
+        description: "Answer questions.",
+        model: MODEL_WHITELIST[0],
+        thinking_level: "low",
+        prompt_append: "Be concise.",
+        tools: { allow: ["browser", "files"] },
+      },
+      {
+        id: "basic-agentic",
+        description: "Do one action.",
+        model: MODEL_WHITELIST[1],
+        thinking_level: "medium",
+        prompt_append: "Act.",
+        tools: { allow: "*" },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("buildWorkerRequest carries category extras additively", () => {
+  const task = createTask("hello");
+  const base = buildWorkerRequest(task, "default-model");
+  assert.ok(!("category" in base));
+  assert.ok(!("thinkingLevel" in base));
+  assert.ok(!("appendSystemPrompt" in base));
+  const extras = buildWorkerRequest(
+    task,
+    "default-model",
+    null,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { thinkingLevel: "high", appendSystemPrompt: ["Do it."], category: "question" },
+  );
+  assert.equal(extras.thinkingLevel, "high");
+  assert.deepEqual(extras.appendSystemPrompt, ["Do it."]);
+  assert.equal(extras.category, "question");
+  const positional = buildWorkerRequest(
+    task,
+    "default-model",
+    null,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "low",
+    ["Be concise."],
+    "question",
+  );
+  assert.equal(positional.thinkingLevel, "low");
+  assert.deepEqual(positional.appendSystemPrompt, ["Be concise."]);
+  assert.equal(positional.category, "question");
+});
+
+test("user-selected category bypasses the classifier and drives worker request fields", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    let calls = 0;
+    const classifier: ClassifierFn = async () => {
+      calls++;
+      return { category: "basic-agentic", confidence: 0.9, source: "classifier" };
+    };
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat > request.json\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: "openrouter/default/model",
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: categoriesConfig(),
+      classifier,
+    });
+    const task = createTask("explain this", { category: "question", category_source: "user" });
+    runner.submit(task);
+    await waitDone(store, task.id);
+    assert.equal(task.status, "succeeded", task.error ?? "");
+    assert.equal(calls, 0);
+    assert.equal(task.category, "question");
+    assert.equal(task.category_source, "user");
+    const request = JSON.parse(readFileSync(join(runner.workspaceFor(task), "request.json"), "utf8"));
+    assert.equal(request.category, "question");
+    assert.equal(request.model, MODEL_WHITELIST[0]);
+    assert.equal(request.thinkingLevel, "low");
+    assert.deepEqual(request.appendSystemPrompt, ["Be concise."]);
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifier dispatch applies history, hysteresis and threshold switching across turns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const calls: Array<{ prompt: string; history: HistoryTurn[]; currentCategory: string | null; apiKey: string | null; imageCount: number }> = [];
+    const classifier: ClassifierFn = async (input) => {
+      calls.push({
+        prompt: input.prompt,
+        history: input.history,
+        currentCategory: input.currentCategory,
+        apiKey: input.apiKey,
+        imageCount: input.imageCount,
+      });
+      if (calls.length === 1) return { category: "question", confidence: 0.9, source: "classifier" };
+      if (calls.length === 2) return { category: "basic-agentic", confidence: 0.4, source: "classifier" };
+      return { category: "basic-agentic", confidence: 0.95, source: "classifier" };
+    };
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat >/dev/null\nprintf 'turn reply\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: "openrouter/default/model",
+      mode: "print",
+      unsafeNoSandbox: true,
+      baseEnv: { ...process.env, OPENROUTER_API_KEY: "sk-classifier-test" },
+      categories: categoriesConfig(),
+      classifier,
+    });
+    const first = runner.create("What is the capital of France?");
+    await waitDone(store, first.id);
+    assert.equal(first.category, "question");
+    assert.equal(first.category_source, "classifier");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].history, []);
+    assert.equal(calls[0].currentCategory, null);
+    assert.equal(calls[0].apiKey, "sk-classifier-test");
+
+    const second = runner.create("Now do it", { thread_id: first.id, parent_id: first.id });
+    await waitDone(store, second.id);
+    assert.equal(first.category, "question");
+    assert.equal(second.category, "question", "low-confidence switch must be rejected by hysteresis");
+    assert.equal(second.category_source, "classifier");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].currentCategory, "question");
+    assert.ok(calls[1].history.some((turn) => turn.prompt === "What is the capital of France?"));
+    assert.ok(calls[1].history.some((turn) => (turn.output ?? "").includes("turn reply")));
+
+    const third = runner.create("Do something else", { thread_id: first.id, parent_id: second.id });
+    await waitDone(store, third.id);
+    assert.equal(third.category, "basic-agentic");
+    assert.equal(third.category_source, "classifier");
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].currentCategory, "question");
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reclassify every-n-turns skips intermediate turns and inherits the category", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    let calls = 0;
+    const classifier: ClassifierFn = async () => {
+      calls++;
+      return { category: "question", confidence: 0.9, source: "classifier" };
+    };
+    const config = categoriesConfig();
+    config.classifier.reclassify = "every-n-turns";
+    config.classifier.n_turns = 2;
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat >/dev/null\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: config,
+      classifier,
+    });
+    const first = runner.create("one");
+    await waitDone(store, first.id);
+    assert.equal(calls, 1);
+    assert.equal(first.category, "question");
+    const second = runner.create("two", { thread_id: first.id, parent_id: first.id });
+    await waitDone(store, second.id);
+    assert.equal(calls, 1, "turn 2 must not call the classifier");
+    assert.equal(second.category, "question");
+    assert.equal(second.category_source, "inherited");
+    const third = runner.create("three", { thread_id: first.id, parent_id: second.id });
+    await waitDone(store, third.id);
+    assert.equal(calls, 2, "turn 3 must reclassify");
+    assert.equal(third.category, "question");
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("lineage-inherited category comes from the parent conversation without classification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const parent = store.add(
+      createTask("parent task", { category: "question", category_source: "classifier", status: "succeeded" }),
+    );
+    let calls = 0;
+    const classifier: ClassifierFn = async () => {
+      calls++;
+      return { category: "basic-agentic", confidence: 0.9, source: "classifier" };
+    };
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat > request.json\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: categoriesConfig(),
+      classifier,
+    });
+    const child = createTask("child task", { inherited_from: parent.id });
+    runner.submit(child);
+    await waitDone(store, child.id);
+    assert.equal(child.status, "succeeded", child.error ?? "");
+    assert.equal(calls, 0);
+    assert.equal(child.category, "question");
+    assert.equal(child.category_source, "inherited");
+    const request = JSON.parse(readFileSync(join(runner.workspaceFor(child), "request.json"), "utf8"));
+    assert.equal(request.category, "question");
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifier fallback records a warning and persists the default category/source", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const classifier: ClassifierFn = async () => ({
+      category: "basic-agentic",
+      confidence: 0,
+      source: "fallback",
+      warning: "classifier request failed with HTTP 500",
+    });
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat > request.json\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: categoriesConfig(),
+      classifier,
+    });
+    const task = runner.create("anything");
+    await waitDone(store, task.id);
+    assert.equal(task.status, "succeeded", task.error ?? "");
+    assert.equal(task.category, "basic-agentic");
+    assert.equal(task.category_source, "default");
+    assert.ok(task.warnings.some((warning) => warning.includes("HTTP 500")), JSON.stringify(task.warnings));
+    const request = JSON.parse(readFileSync(join(runner.workspaceFor(task), "request.json"), "utf8"));
+    assert.equal(request.category, "basic-agentic");
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("category tool filtering runs before credentials, MCP rewriting and cache staging", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const registry = new ToolRegistry(join(dir, "tools"), {});
+    const credentials = new CredentialStore(join(dir, "state"));
+    const owner = { scope: "conversation" as const, rootId: "t_conv", taskId: "t_conv-1", origin: "task" };
+    const allowed = registry.create(
+      {
+        name: "allowed-tool",
+        kind: "command",
+        description: "allowed",
+        input_schema: { type: "object", properties: {} },
+        command: { argv: ["sh", "-c", "echo allowed"], files: { "run.sh": "#!/bin/sh\necho allowed\n" } },
+        required_credentials: ["OK_TOKEN"],
+      },
+      owner,
+    );
+    const filtered = registry.create(
+      {
+        name: "filtered-tool",
+        kind: "command",
+        description: "filtered",
+        input_schema: { type: "object", properties: {} },
+        command: { argv: ["sh", "-c", "echo filtered"], files: { "run.sh": "#!/bin/sh\necho filtered\n" } },
+        required_credentials: ["OK_TOKEN"],
+      },
+      owner,
+    );
+    credentials.put({ key: "tok", value: "secret-value", kind: "secret" });
+    for (const manifest of [allowed, filtered]) {
+      credentials.putBinding({
+        tool_id: manifest.id,
+        version: manifest.version,
+        source_sha256: manifest.provenance.sha256,
+        env: { OK_TOKEN: "tok" },
+        bound_by: "human",
+        bound_at: "2026-01-01T00:00:00.000000+00:00",
+      });
+    }
+    const config = categoriesConfig();
+    config.categories[0].tools = { allow: ["allowed-tool"] };
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat > request.json\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      registry,
+      toolCacheRoot: join(dir, "tool-cache"),
+      credentials,
+      categories: config,
+    });
+    const task = createTask("filter tools", {
+      thread_id: "t_conv",
+      category: "question",
+      category_source: "user",
+    });
+    runner.submit(task);
+    await waitDone(store, task.id);
+    assert.equal(task.status, "succeeded", task.error ?? "");
+    const request = JSON.parse(readFileSync(join(runner.workspaceFor(task), "request.json"), "utf8"));
+    const toolNames = (request.tools as Array<{ manifest: { name: string } }>).map((tool) => tool.manifest.name);
+    assert.ok(toolNames.includes("allowed-tool"));
+    assert.ok(!toolNames.includes("filtered-tool"));
+    assert.ok(!toolNames.includes("codemode"));
+    assert.ok(!toolNames.includes("tool_search"));
+    const shipped = (request.toolCredentials ?? {}) as Record<string, unknown>;
+    assert.ok(shipped[allowed.id]);
+    assert.equal(shipped[filtered.id], undefined);
+    const cacheRoot = join(dir, "tool-cache", "t_conv");
+    assert.ok(existsSync(join(cacheRoot, allowed.id)));
+    assert.ok(!existsSync(join(cacheRoot, filtered.id)));
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("same-session plan-research -> question transition drops write and extension tools", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const registry = new ToolRegistry(join(dir, "tools"), {});
+    const config = categoriesConfig();
+    config.categories[0].tools = { allow: ["files"] };
+    config.categories.push({
+      id: "plan-research",
+      description: "Research and write.",
+      model: MODEL_WHITELIST[1],
+      thinking_level: "high",
+      prompt_append: "Plan first.",
+      tools: { allow: ["files", "write-note", "publish-ext", "codemode", "tool_search"] },
+    });
+    let calls = 0;
+    const classifier: ClassifierFn = async () => {
+      calls++;
+      return calls === 1
+        ? { category: "plan-research", confidence: 0.9, source: "classifier" }
+        : { category: "question", confidence: 0.95, source: "classifier" };
+    };
+    const root = createTask("research and write a report", { id: "t_planresearch01" });
+    const owner = { scope: "conversation" as const, rootId: root.id, taskId: root.id, origin: "human" };
+    registry.create(
+      {
+        name: "write-note",
+        kind: "command",
+        description: "write a note",
+        input_schema: { type: "object", properties: {} },
+        command: { argv: ["sh", "-c", "echo noted"], files: { "run.sh": "#!/bin/sh\necho noted\n" } },
+      },
+      owner,
+    );
+    registry.create(
+      {
+        name: "publish-ext",
+        kind: "extension",
+        description: "publish extension",
+        extension: { entry: "ext.ts" },
+        files: { "ext.ts": "export default () => {};\n" },
+      },
+      owner,
+      { allowExtension: true },
+    );
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat > request.json\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      registry,
+      toolCacheRoot: join(dir, "tool-cache"),
+      categories: config,
+      classifier,
+    });
+    try {
+      const first = runner.submit(root);
+      await waitDone(store, first.id);
+      assert.equal(first.status, "succeeded", first.error ?? "");
+      assert.equal(first.category, "plan-research");
+      assert.equal(first.category_source, "classifier");
+      const firstRequest = JSON.parse(readFileSync(join(runner.workspaceFor(first), "request.json"), "utf8"));
+      const firstTools = (firstRequest.tools as Array<{ manifest: { name: string } }>).map((tool) => tool.manifest.name);
+      assert.ok(firstTools.includes("write-note"), JSON.stringify(firstTools));
+      assert.ok(firstTools.includes("publish-ext"), JSON.stringify(firstTools));
+      assert.ok(firstTools.includes("codemode"), JSON.stringify(firstTools));
+      assert.ok(firstTools.includes("tool_search"), JSON.stringify(firstTools));
+
+      const second = runner.create("just explain the conclusion", { thread_id: first.id, parent_id: first.id });
+      await waitDone(store, second.id);
+      assert.equal(second.status, "succeeded", second.error ?? "");
+      assert.equal(second.category, "question");
+      assert.equal(second.category_source, "classifier");
+      assert.equal(calls, 2);
+      assert.equal(runner.workspaceFor(second), runner.workspaceFor(first));
+      const secondRequest = JSON.parse(readFileSync(join(runner.workspaceFor(second), "request.json"), "utf8"));
+      assert.equal(secondRequest.sessionId, first.id);
+      assert.equal(secondRequest.category, "question");
+      const secondTools = (secondRequest.tools as Array<{ manifest: { name: string } }>).map((tool) => tool.manifest.name);
+      assert.ok(!secondTools.includes("write-note"), JSON.stringify(secondTools));
+      assert.ok(!secondTools.includes("publish-ext"), JSON.stringify(secondTools));
+      assert.ok(!secondTools.includes("codemode"), JSON.stringify(secondTools));
+      assert.ok(!secondTools.includes("tool_search"), JSON.stringify(secondTools));
+    } finally {
+      await runner.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("vision gating fails closed for image turns when capabilities are unsupported or unavailable", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const script = fakeWorker(dir, "cat > request.json\nprintf 'ok\\n'\n");
+    const makeRunner = (capabilities: ModelCapabilities) =>
+      new Runner({
+        store,
+        workspaceRoot: join(dir, "ws"),
+        workerScript: script,
+        workerBin: "sh",
+        maxWorkers: 1,
+        timeout: null,
+        model: "openrouter/text-only/model",
+        mode: "print",
+        unsafeNoSandbox: true,
+        capabilities,
+      });
+    const upload = {
+      id: "u_0123456789ab",
+      name: "dot.png",
+      size: 4,
+      content_type: "image/png",
+      created_at: "2026-01-01T00:00:00.000000+00:00",
+    };
+
+    // Catalog says the model is text-only -> fail closed before spawn.
+    const textOnly = makeRunner(
+      new ModelCapabilities({
+        url: "https://example.test/models",
+        fetchFn: (async () =>
+          new Response(
+            JSON.stringify({
+              data: [{ id: "text-only/model", architecture: { input_modalities: ["text"] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )) as typeof fetch,
+      }),
+    );
+    const unsupported = createTask("look", { uploads: [upload] });
+    textOnly.submit(unsupported);
+    await waitDone(store, unsupported.id);
+    assert.equal(unsupported.status, "failed");
+    assert.match(unsupported.error ?? "", /does not support image inputs/);
+    assert.ok(!existsSync(join(textOnly.workspaceFor(unsupported), "request.json")));
+    await textOnly.close();
+
+    // Catalog unavailable -> supportsVision is null -> fail closed.
+    const unavailable = makeRunner(
+      new ModelCapabilities({
+        url: "https://example.test/models",
+        fetchFn: (async () => new Response("down", { status: 503 })) as typeof fetch,
+      }),
+    );
+    const unknown = createTask("look", { uploads: [upload] });
+    unavailable.submit(unknown);
+    await waitDone(store, unknown.id);
+    assert.equal(unknown.status, "failed");
+    assert.match(unknown.error ?? "", /Cannot verify image support/);
+    assert.ok(!existsSync(join(unavailable.workspaceFor(unknown), "request.json")));
+    await unavailable.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// --- Wave 2 review fixes: policies, worker category events, catch path, history bound, worker wiring ---
+
+test("reclassify first-turn classifies only turn 1 and inherits on later turns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    let calls = 0;
+    const classifier: ClassifierFn = async () => {
+      calls++;
+      return { category: "question", confidence: 0.9, source: "classifier" };
+    };
+    const config = categoriesConfig();
+    config.classifier.reclassify = "first-turn";
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat >/dev/null\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: config,
+      classifier,
+    });
+    const first = runner.create("one");
+    await waitDone(store, first.id);
+    assert.equal(calls, 1);
+    assert.equal(first.category, "question");
+    assert.equal(first.category_source, "classifier");
+
+    const second = runner.create("two", { thread_id: first.id, parent_id: first.id });
+    await waitDone(store, second.id);
+    assert.equal(calls, 1, "turn 2 must not call the classifier under first-turn");
+    assert.equal(second.category, "question");
+    assert.equal(second.category_source, "inherited");
+
+    const third = runner.create("three", { thread_id: first.id, parent_id: second.id });
+    await waitDone(store, third.id);
+    assert.equal(calls, 1, "turn 3 must not call the classifier under first-turn");
+    assert.equal(third.category, "question");
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("worker category JSONL events cannot inject unknown ids or forge provenance", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const script = fakeWorker(
+      dir,
+      [
+        "cat >/dev/null",
+        "printf '%s\\n' '{\"type\":\"category\",\"id\":\"ghost\",\"source\":\"user\"}'",
+        "printf '%s\\n' '{\"type\":\"category\",\"id\":\"basic-agentic\",\"source\":\"user\"}'",
+        "printf '%s\\n' '{\"type\":\"category\",\"id\":\"question\",\"source\":\"classifier\"}'",
+        "printf '%s\\n' '{\"type\":\"category\",\"id\":\"question\",\"source\":\"default\"}'",
+      ].join("\n") + "\n",
+    );
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: script,
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "json",
+      unsafeNoSandbox: true,
+      categories: categoriesConfig(),
+    });
+    const task = runner.create("echo", { category: "question", category_source: "user" });
+    await waitDone(store, task.id);
+    assert.equal(task.status, "succeeded", task.error ?? "");
+    assert.equal(task.category, "question", "mismatched/unknown category ids are ignored");
+    assert.equal(task.category_source, "user", "worker source fields never overwrite provenance");
+    await runner.close();
+
+    // Categories disabled: even a syntactically valid category event is ignored.
+    const disabledRunner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws-disabled"),
+      workerScript: script,
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "json",
+      unsafeNoSandbox: true,
+    });
+    const plain = createTask("no categories");
+    disabledRunner.submit(plain);
+    await waitDone(store, plain.id);
+    assert.equal(plain.status, "succeeded", plain.error ?? "");
+    assert.equal(plain.category, null);
+    assert.equal(plain.category_source, null);
+    await disabledRunner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dispatchCategory catch path and injected sources never manufacture user provenance", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    let calls = 0;
+    let mode: "question" | "throw" | "forge-user" | "fallback-user" = "question";
+    const classifier: ClassifierFn = async () => {
+      calls++;
+      if (mode === "throw") throw new Error("boom");
+      if (mode === "forge-user") {
+        return { category: "basic-agentic", confidence: 0.95, source: "user" };
+      }
+      if (mode === "fallback-user") {
+        return { category: "basic-agentic", confidence: 0, source: "user", warning: "fallback said user" };
+      }
+      return { category: "question", confidence: 0.9, source: "classifier" };
+    };
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat >/dev/null\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: categoriesConfig(),
+      classifier,
+    });
+    const first = runner.create("first");
+    await waitDone(store, first.id);
+    assert.equal(first.category, "question");
+    assert.equal(first.category_source, "classifier");
+
+    // Classifier throws on turn 2: warning recorded, prior category retained.
+    mode = "throw";
+    const second = runner.create("second", { thread_id: first.id, parent_id: first.id });
+    await waitDone(store, second.id);
+    assert.equal(second.status, "succeeded", second.error ?? "");
+    assert.equal(second.category, "question");
+    assert.equal(second.category_source, "classifier");
+    assert.ok(second.warnings.some((warning) => warning.includes("classifier_error: boom")));
+
+    // Prior user category on turn 1, classifier throws on turn 2: the new turn
+    // must not be stamped as user-selected.
+    mode = "question";
+    const root = runner.create("user root", { category: "question", category_source: "user" });
+    await waitDone(store, root.id);
+    assert.equal(root.category_source, "user");
+    mode = "throw";
+    const inherited = runner.create("user followup", { thread_id: root.id, parent_id: root.id });
+    await waitDone(store, inherited.id);
+    assert.equal(inherited.category, "question");
+    assert.equal(inherited.category_source, "inherited");
+
+    // An injected ClassifierFn claiming source "user" is never accepted.
+    mode = "forge-user";
+    const forged = runner.create("forge", { thread_id: first.id, parent_id: second.id });
+    await waitDone(store, forged.id);
+    assert.equal(forged.category, "basic-agentic");
+    assert.equal(forged.category_source, "classifier");
+
+    // Even a fallback-like result with source "user" is normalized away.
+    mode = "fallback-user";
+    const forgedFallback = runner.create("forge fallback", {
+      thread_id: root.id,
+      parent_id: inherited.id,
+    });
+    await waitDone(store, forgedFallback.id);
+    assert.notEqual(forgedFallback.category_source, "user");
+    assert.equal(forgedFallback.category_source, "inherited");
+    assert.ok(forgedFallback.warnings.some((warning) => warning.includes("fallback said user")));
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildHistory trims oldest turns so the history array fits max_context_chars", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-runner-"));
+  try {
+    const store = new TaskStore(join(dir, "tasks"));
+    const root = createTask("root", { id: "t_history_root", status: "succeeded" });
+    store.add(root);
+    for (let index = 0; index < 4; index++) {
+      const prior = createTask(`old prompt ${index} ${"x".repeat(80)}`, {
+        thread_id: root.id,
+        parent_id: root.id,
+        status: "succeeded",
+        output: `assistant reply ${index}`,
+      });
+      store.add(prior);
+    }
+    let captured: HistoryTurn[] = [];
+    const classifier: ClassifierFn = async (input) => {
+      captured = input.history;
+      return { category: "question", confidence: 0.9, source: "classifier" };
+    };
+    const config = categoriesConfig();
+    config.classifier.max_context_chars = 220;
+    const runner = new Runner({
+      store,
+      workspaceRoot: join(dir, "ws"),
+      workerScript: fakeWorker(dir, "cat >/dev/null\nprintf 'ok\\n'\n"),
+      workerBin: "sh",
+      maxWorkers: 1,
+      timeout: null,
+      model: null,
+      mode: "print",
+      unsafeNoSandbox: true,
+      categories: config,
+      classifier,
+    });
+    const current = runner.create("now", { thread_id: root.id, parent_id: root.id });
+    await waitDone(store, current.id);
+    assert.equal(current.status, "succeeded", current.error ?? "");
+    assert.ok(captured.length > 0 && captured.length < 4, `expected trimmed history, got ${captured.length}`);
+    assert.ok(captured.some((turn) => turn.prompt.includes("old prompt 3")));
+    assert.ok(!captured.some((turn) => turn.prompt.includes("old prompt 0")));
+    const excerpt = buildHistoryExcerpt(captured, config.classifier.max_context_chars);
+    assert.ok(excerpt.length <= config.classifier.max_context_chars);
+    assert.equal(excerpt.startsWith("…"), false, "trimmed turns fit without excerpt truncation");
+    await runner.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("worker gates codemode/tool_search by request.tools and wires category extras", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-worker-"));
+  const agentDir = join(dir, "pi");
+  mkdirSync(agentDir, { recursive: true });
+  const bodies: any[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      bodies.push(raw ? JSON.parse(raw) : null);
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      const base = {
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "custom/model",
+      };
+      res.write(
+        `data: ${JSON.stringify({
+          ...base,
+          choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: null }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          ...base,
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        })}\n\n`,
+      );
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  writeFileSync(
+    join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        openrouter: {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          apiKey: "OPENROUTER_API_KEY",
+          api: "openai-completions",
+          models: [
+            {
+              id: "custom/model",
+              name: "Custom",
+              reasoning: true,
+              input: ["text"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 8192,
+              maxTokens: 1024,
+              thinkingLevels: ["off", "minimal", "low", "medium", "high"],
+            },
+          ],
+        },
+      },
+    }),
+  );
+  // Activate codemode/tool_search when registered, so the model request body
+  // directly reveals whether the worker loaded each extension.
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    JSON.stringify({ defaultTools: ["read", "codemode", "tool_search"] }),
+  );
+  const workerScript = join(import.meta.dirname, "..", "src", "worker.ts");
+  const runWorker = async (request: Record<string, unknown>, subdir: string) => {
+    const workspace = join(dir, subdir);
+    mkdirSync(workspace, { recursive: true });
+    const before = bodies.length;
+    const child = spawn(process.execPath, ["--experimental-strip-types", workerScript], {
+      cwd: workspace,
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.stdin.end(
+      JSON.stringify({
+        prompt: "hi",
+        model: "openrouter/custom/model",
+        sessionId: `s_${subdir}`,
+        apiKey: "sk-worker-test",
+        ...request,
+      }),
+    );
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`worker timed out: ${stderr}`));
+      }, 15_000);
+      child.on("close", (exitCode) => {
+        clearTimeout(timer);
+        resolve(exitCode);
+      });
+    });
+    return { code, stdout, stderr, requests: bodies.slice(before) as any[] };
+  };
+  const toolNames = (body: any): string[] => (body.tools ?? []).map((tool: any) => tool.function?.name);
+  try {
+    // No request.tools (direct/dev invocation): legacy behaviour loads both;
+    // appendSystemPrompt, thinkingLevel and the category event are wired.
+    const direct = await runWorker(
+      {
+        appendSystemPrompt: ["EXTRA SYSTEM SECTION"],
+        thinkingLevel: "high",
+        category: "question",
+      },
+      "direct",
+    );
+    assert.equal(direct.code, 0, direct.stderr);
+    assert.equal(direct.requests.length, 1);
+    const directBody = direct.requests[0];
+    const directNames = toolNames(directBody);
+    assert.ok(directNames.includes("codemode"), `expected codemode in ${directNames}`);
+    assert.ok(directNames.includes("tool_search"), `expected tool_search in ${directNames}`);
+    const systemMessage = directBody.messages.find((message: any) => message.role === "system");
+    assert.match(String(systemMessage?.content ?? ""), /EXTRA SYSTEM SECTION/);
+    assert.deepEqual(directBody.reasoning, { effort: "high" });
+    const categoryEvent = direct.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .find((event) => event?.type === "category");
+    assert.deepEqual(categoryEvent, { type: "category", id: "question" });
+
+    // request.tools supplied without codemode/tool_search: both stay unloaded.
+    const stripped = await runWorker({ tools: [] }, "stripped");
+    assert.equal(stripped.code, 0, stripped.stderr);
+    const strippedNames = toolNames(stripped.requests[0]);
+    assert.ok(!strippedNames.includes("codemode"), `unexpected codemode in ${strippedNames}`);
+    assert.ok(!strippedNames.includes("tool_search"), `unexpected tool_search in ${strippedNames}`);
+    assert.ok(strippedNames.includes("read"), `expected core read tool in ${strippedNames}`);
+
+    // request.tools with only codemode: codemode loads, tool_search does not.
+    const codemodeManifest = builtinManifests({}).find((manifest) => manifest.id === "builtin:codemode");
+    assert.ok(codemodeManifest);
+    const partial = await runWorker(
+      { tools: [{ manifest: codemodeManifest, cachePath: null }] },
+      "partial",
+    );
+    assert.equal(partial.code, 0, partial.stderr);
+    const partialNames = toolNames(partial.requests[0]);
+    assert.ok(partialNames.includes("codemode"), `expected codemode in ${partialNames}`);
+    assert.ok(!partialNames.includes("tool_search"), `unexpected tool_search in ${partialNames}`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

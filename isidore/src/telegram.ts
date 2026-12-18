@@ -7,6 +7,7 @@ import {
   type ApprovalRequest,
   type ApprovalStore,
 } from "./approvals.ts";
+import { findCategory, type CategoriesConfig, type CategoryDef, type CategorySource } from "./categories.ts";
 import type { Runner } from "./runner.ts";
 
 import { readTemplateAsset } from "./templates.ts";
@@ -208,6 +209,8 @@ export interface TelegramOptions {
   capabilities?: ModelCapabilities;
   /** Default model id used when a task has no explicit model. */
   defaultModel?: string | null;
+  /** Parsed categories config; null/unset disables categories and /category. */
+  categories?: CategoriesConfig | null;
   /** Debounce window in ms for grouping media_group_id albums. */
   albumDebounceMs?: number;
 }
@@ -269,6 +272,7 @@ export class TelegramBot {
   private readonly uploadsRoot: string | null;
   private readonly capabilities: ModelCapabilities | null;
   private readonly defaultModel: string | null;
+  private readonly categories: CategoriesConfig | null;
   private readonly albumDebounceMs: number;
   private readonly apiBase: string;
   private readonly pollTimeout: number;
@@ -282,6 +286,8 @@ export class TelegramBot {
   private readonly albums = new Map<string, AlbumBuffer>();
   /** Chats that issued /new without a prompt and will start a fresh thread on the next message. */
   private readonly newConversation = new Set<string>();
+  /** Per-chat sticky category override; null/absent means auto (runner classifies). */
+  private readonly chatCategories = new Map<string, string | null>();
   private offset = 0;
   private stopped = false;
 
@@ -297,6 +303,10 @@ export class TelegramBot {
     this.uploadsRoot = options.uploadsRoot ?? null;
     this.capabilities = options.capabilities ?? null;
     this.defaultModel = options.defaultModel ?? null;
+    // Fall back to the runner's categories config so an app that wires
+    // settings.categories only into the runner still gets Telegram categories.
+    const runnerCategories = (runner as unknown as { categories?: CategoriesConfig | null }).categories ?? null;
+    this.categories = options.categories !== undefined ? options.categories : runnerCategories;
     this.albumDebounceMs = options.albumDebounceMs ?? 400;
     this.apiBase = (options.apiBase ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.pollTimeout = options.pollTimeout ?? 30;
@@ -517,6 +527,7 @@ export class TelegramBot {
       // Brand the first contact with the logo; fall back to the plain help text.
       if (!(await this.sendLogo(chatId, formatHtml(this.help())))) await this.send(chatId, this.help());
     } else if (command === "/help") await this.send(chatId, this.help());
+    else if (command === "/category") await this.category(chatId, rest);
     else if (command === "/new") {
       if (!rest) {
         this.newConversation.add(chatId);
@@ -719,7 +730,11 @@ export class TelegramBot {
       parent = turns[turns.length - 1] ?? targetTask;
     }
 
-    const effectiveModel = parent?.model ?? this.defaultModel;
+    const categoryFields = this.categoryFields(chatId);
+    const overrideCategoryDef = this.categoryDef(categoryFields.category);
+    const parentCategoryDef = this.categoryDef(parent?.category);
+    const effectiveModel =
+      parent?.model ?? overrideCategoryDef?.model ?? parentCategoryDef?.model ?? this.defaultModel;
     await this.capabilities.ensureFresh();
     const vision = this.capabilities.supportsVision(effectiveModel);
     if (vision === false) {
@@ -769,6 +784,7 @@ export class TelegramBot {
         model: parent.model,
         origin: `telegram:${chatId}`,
         uploads,
+        ...categoryFields,
       });
       await this.send(
         chatId,
@@ -784,6 +800,7 @@ export class TelegramBot {
       id: taskId,
       origin: `telegram:${chatId}`,
       uploads,
+      ...categoryFields,
     });
     await this.send(
       chatId,
@@ -792,7 +809,7 @@ export class TelegramBot {
   }
 
   private async create(chatId: string, prompt: string): Promise<void> {
-    const task = this.runner.create(prompt, { origin: `telegram:${chatId}` });
+    const task = this.runner.create(prompt, { origin: `telegram:${chatId}`, ...this.categoryFields(chatId) });
     await this.send(chatId, `Queued ${task.id}\n${prompt.slice(0, 500)}`);
   }
 
@@ -811,8 +828,64 @@ export class TelegramBot {
       thread_id: root,
       model: parent.model,
       origin: `telegram:${chatId}`,
+      ...this.categoryFields(chatId),
     });
     await this.send(chatId, `Queued ${next.id} (follow-up of ${root})\n${prompt.slice(0, 500)}`);
+  }
+
+  private categoryDef(id: string | null | undefined): CategoryDef | undefined {
+    if (!this.categories || !id) return undefined;
+    return findCategory(this.categories, id);
+  }
+
+  /** category/category_source overrides for a chat's next task (null = auto). */
+  private categoryFields(chatId: string): { category: string | null; category_source: CategorySource | null } {
+    const selected = this.chatCategories.get(chatId) ?? null;
+    const def = this.categoryDef(selected);
+    if (!def) return { category: null, category_source: null };
+    return { category: def.id, category_source: "user" };
+  }
+
+  /** /category [id|auto|clear|off]: show or set this chat's sticky category. */
+  private async category(chatId: string, rest: string): Promise<void> {
+    const config = this.categories;
+    if (!config) {
+      await this.send(chatId, "Categories are not enabled. Allowed category IDs: (none).");
+      return;
+    }
+    const arg = rest.trim();
+    if (!arg) {
+      const selected = this.chatCategories.get(chatId) ?? null;
+      const lines = [
+        `Current category: ${selected ?? "auto"}`,
+        "",
+        "Available categories:",
+        ...config.categories.map((category) => `${category.id}  ${category.description}`),
+        "",
+        "Use /category <id> to select one, or /category auto to let isidore classify.",
+      ];
+      await this.send(chatId, lines.join("\n"));
+      return;
+    }
+    const lowered = arg.toLowerCase();
+    // Resolve a real category ID first so an ID named auto/clear/off is never
+    // shadowed by the clear aliases below.
+    const def = findCategory(config, arg) ?? findCategory(config, lowered);
+    if (def) {
+      this.chatCategories.set(chatId, def.id);
+      await this.send(
+        chatId,
+        `Category set to ${def.id} (${def.description}). Use /category auto to clear.`,
+      );
+      return;
+    }
+    if (lowered === "auto" || lowered === "clear" || lowered === "off") {
+      this.chatCategories.set(chatId, null);
+      await this.send(chatId, "Category override cleared; isidore will classify automatically.");
+      return;
+    }
+    const allowed = config.categories.map((category) => category.id).join(", ");
+    await this.send(chatId, `Unknown category ${JSON.stringify(arg)}. Allowed category IDs: ${allowed}.`);
   }
 
   private async list(chatId: string): Promise<void> {
@@ -1194,6 +1267,7 @@ export class TelegramBot {
     if (task.exit_code !== null) head += `  (exit ${task.exit_code})`;
     if (task.schedule_id) head += `  [schedule ${task.schedule_id}]`;
     if (task.thread_id) head += `  [follow-up of ${task.thread_id}]`;
+    if (task.category) head += `  [${task.category}${task.category_source ? ` (${task.category_source})` : ""}]`;
     let body = task.output.trim();
     if (task.error) body += `\n\nstderr:\n${task.error.trim()}`;
     return `${head}\n${task.prompt.slice(0, 300)}\n\n${body}`.trim();
@@ -1204,6 +1278,7 @@ export class TelegramBot {
       "isidore - spawn isolated Pi tasks",
       "",
       "/new [prompt]   start a new conversation",
+      ...(this.categories ? ["/category [id|auto]   show or choose the task category for this chat"] : []),
       "messages continue the current conversation (reply to a task message to switch threads)",
       "/list           recent tasks",
       "/status <id>    task details and output",

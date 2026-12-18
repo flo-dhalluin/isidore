@@ -18,6 +18,7 @@ INDEX_HTML = """<!doctype html>
   .s header { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
   .id { color: var(--muted); font-size: .8rem; }
   .mode { font-size: .75rem; text-transform: uppercase; letter-spacing: .08em; color: var(--accent); }
+  .cat { font-size: .75rem; color: var(--muted); }
   .prompt { margin: .35rem 0 0; white-space: pre-wrap; word-break: break-word; }
   .meta { color: var(--muted); font-size: .8rem; margin-top: .3rem; }
   button { background: transparent; color: var(--fg); border: 1px solid var(--line); padding: .3rem .6rem;
@@ -48,6 +49,7 @@ function render(items) {
       <header>
         <span class="id">${esc(s.id)}</span>
         <span class="mode">${esc(s.mode)}</span>
+        ${s.category ? `<span class="cat">category: ${esc(s.category)}</span>` : ""}
         <span class="id">${s.enabled ? "enabled" : "done"}</span>
         <button data-cancel="${esc(s.id)}">cancel</button>
       </header>

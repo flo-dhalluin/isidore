@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "default_category": "basic-agentic",
+  "classifier": {
+    "model": "openrouter/google/gemma-4-26b-a4b-it",
+    "timeout_ms": 8000,
+    "max_context_chars": 4000,
+    "reclassify": "every-turn",
+    "n_turns": 3,
+    "switch_threshold": 0.7
+  },
+  "categories": [
+    {
+      "id": "question",
+      "description": "Factual questions, explanations, brainstorming, short research. No side effects expected.",
+      "model": "openrouter/deepseek/deepseek-flash-latest",
+      "thinking_level": "low",
+      "prompt_append": "Answer directly and concisely. Do not create files, events or tools unless explicitly asked.",
+      "tools": {
+        "allow": ["browser", "files"]
+      }
+    },
+    {
+      "id": "basic-agentic",
+      "description": "Single concrete action: create a calendar event, schedule a reminder, send a file, look something up and act on it.",
+      "model": "openrouter/deepseek/deepseek-flash-latest",
+      "thinking_level": "medium",
+      "prompt_append": "Perform the requested action with the minimum number of tool calls. Confirm destructive actions via the approvals tool.",
+      "tools": {
+        "allow": ["browser", "scheduler", "files", "approvals"]
+      }
+    },
+    {
+      "id": "plan-research",
+      "description": "Deep research, multi-source synthesis, writing reports or documents, code inspection tasks.",
+      "model": "openrouter/qwen/qwen4-max",
+      "thinking_level": "high",
+      "prompt_append": "Plan before acting. Cite sources. Produce a structured artifact when the output is substantial.",
+      "tools": {
+        "allow": ["browser", "files", "codemode", "tool_search"]
+      }
+    },
+    {
+      "id": "complex-coordination",
+      "description": "Multi-step projects needing tool authoring, scheduled follow-ups, sub-task spawning, or coordination across several systems.",
+      "model": "openrouter/qwen/qwen4-max",
+      "thinking_level": "high",
+      "prompt_append": "Break the work into phases. Use the scheduler and task spawning for long-running work. Keep the user informed of progress.",
+      "tools": {
+        "allow": "*"
+      }
+    }
+  ]
+}
