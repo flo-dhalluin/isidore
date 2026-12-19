@@ -145,6 +145,16 @@ class ClientForwardingTest(unittest.TestCase):
         self.assertNotIn("conversation_id", payload)
         self.assertEqual(payload, {"prompt": "p", "origin": "scheduler"})
 
+    def test_category_forwarded_when_truthy(self):
+        payload = self.run_create(category="research")
+        self.assertEqual(payload["category"], "research")
+
+    def test_falsy_category_not_forwarded(self):
+        for value in (None, ""):
+            payload = self.run_create(category=value)
+            self.assertNotIn("category", payload)
+            self.assertEqual(payload, {"prompt": "p", "origin": "scheduler"})
+
 
 if __name__ == "__main__":
     unittest.main()

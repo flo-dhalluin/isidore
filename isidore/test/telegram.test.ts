@@ -6,11 +6,12 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { ApprovalStore, type ApprovalCreateInput } from "../src/approvals.ts";
+import type { CategoriesConfig } from "../src/categories.ts";
 import { CollectionRegistry, type ToolCollection } from "../src/collections.ts";
 import { MAX_UPLOAD_BYTES } from "../src/limits.ts";
 import { ModelCapabilities } from "../src/model-capabilities.ts";
 import { TaskStore, createTask, type Task } from "../src/store.ts";
-import { TelegramBot, deriveWebhookSecret } from "../src/telegram.ts";
+import { TelegramBot, deriveWebhookSecret, type TelegramOptions } from "../src/telegram.ts";
 import { ToolRegistry, type ToolInput } from "../src/tools.ts";
 import { uploadPath } from "../src/uploads.ts";
 
@@ -171,6 +172,8 @@ async function withBot(
     api: Awaited<ReturnType<typeof fakeApi>>;
     secret: string;
   }) => Promise<void>,
+  extraOptions: Partial<TelegramOptions> = {},
+  allowedChats = new Set(["42"]),
 ): Promise<void> {
   const api = await fakeApi();
   const dir = mkdtempSync(join(tmpdir(), "isidore-telegram-"));
@@ -185,11 +188,12 @@ async function withBot(
     },
     cancel: () => false,
   };
-  const bot = new TelegramBot("123:abc", runner as any, store, new Set(["42"]), {
+  const bot = new TelegramBot("123:abc", runner as any, store, allowedChats, {
     apiBase: api.base,
     webhookUrl: "https://example.com/telegram/webhook",
     registry,
     approvals,
+    ...extraOptions,
   });
   try {
     await run({ bot, store, registry, approvals, api, secret: deriveWebhookSecret("123:abc") });
@@ -800,6 +804,7 @@ async function withPhotoBot(
     api: Awaited<ReturnType<typeof fakeApi>>;
     secret: string;
   }) => Promise<void>,
+  extraOptions: Partial<TelegramOptions> = {},
 ): Promise<void> {
   const api = await fakeApi(files);
   const dir = mkdtempSync(join(tmpdir(), "isidore-tg-photo-"));
@@ -820,6 +825,7 @@ async function withPhotoBot(
     capabilities: caps,
     defaultModel,
     albumDebounceMs: 40,
+    ...extraOptions,
   });
   try {
     await run({ bot, store, uploadsRoot, api, secret: deriveWebhookSecret("123:secret-token") });
@@ -1167,3 +1173,433 @@ test("/approve col_… without a collection registry reports it is not configure
     assert.match(sent()[0].body.text, /Collection registry is not configured\./);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Wave 3 Worker E: Telegram categories
+// ---------------------------------------------------------------------------
+
+function testCategories(): CategoriesConfig {
+  return {
+    version: 1,
+    default_category: "question",
+    classifier: {
+      model: "openrouter/test/text",
+      timeout_ms: 1000,
+      max_context_chars: 2000,
+      reclassify: "every-turn",
+      n_turns: 3,
+      switch_threshold: 0.7,
+    },
+    categories: [
+      {
+        id: "question",
+        description: "Quick questions and explanations.",
+        model: "openrouter/test/text",
+        thinking_level: "low",
+        prompt_append: "",
+        tools: { allow: "*" },
+      },
+      {
+        id: "code",
+        description: "Coding and implementation tasks.",
+        model: "openrouter/test/vision",
+        thinking_level: "medium",
+        prompt_append: "",
+        tools: { allow: "*" },
+      },
+    ],
+  };
+}
+
+test("/category lists, sets, validates, clears, and is disabled without config", async () => {
+  const categories = testCategories();
+  await withBot(
+    async ({ bot, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+      const chatCategories = (bot as unknown as { chatCategories: Map<string, string | null> }).chatCategories;
+
+      bot.handleWebhook(secret, message("/help"));
+      await until(() => sent().length === 1);
+      assert.match(sent()[0].body.text, /\/category/);
+
+      // Bare /category shows auto plus every configured id + description.
+      bot.handleWebhook(secret, message("/category"));
+      await until(() => sent().length === 2);
+      const listing = sent()[1].body.text;
+      assert.match(listing, /Current category: auto/);
+      assert.match(listing, /question\s+Quick questions and explanations\./);
+      assert.match(listing, /code\s+Coding and implementation tasks\./);
+
+      // /category <id> stores the sticky override.
+      bot.handleWebhook(secret, message("/category code"));
+      await until(() => sent().length === 3);
+      assert.match(sent()[2].body.text, /Category set to code/);
+      assert.equal(chatCategories.get("42"), "code");
+
+      // Bare /category now reports the active selection.
+      bot.handleWebhook(secret, message("/category"));
+      await until(() => sent().length === 4);
+      assert.match(sent()[3].body.text, /Current category: code/);
+
+      // Invalid id reports the allowed ids and leaves state untouched.
+      bot.handleWebhook(secret, message("/category nope"));
+      await until(() => sent().length === 5);
+      assert.match(sent()[4].body.text, /Unknown category/);
+      assert.match(sent()[4].body.text, /Allowed category IDs: question, code\./);
+      assert.equal(chatCategories.get("42"), "code");
+
+      // auto clears; clear/off are aliases.
+      bot.handleWebhook(secret, message("/category auto"));
+      await until(() => sent().length === 6);
+      assert.match(sent()[5].body.text, /override cleared/i);
+      assert.equal(chatCategories.get("42"), null);
+      bot.handleWebhook(secret, message("/category code"));
+      await until(() => sent().length === 7);
+      assert.equal(chatCategories.get("42"), "code");
+      bot.handleWebhook(secret, message("/category clear"));
+      await until(() => sent().length === 8);
+      assert.equal(chatCategories.get("42"), null);
+      bot.handleWebhook(secret, message("/category code"));
+      await until(() => sent().length === 9);
+      bot.handleWebhook(secret, message("/category off"));
+      await until(() => sent().length === 10);
+      assert.equal(chatCategories.get("42"), null);
+    },
+    { categories },
+  );
+
+  await withBot(async ({ bot, api, secret }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const chatCategories = (bot as unknown as { chatCategories: Map<string, string | null> }).chatCategories;
+
+    bot.handleWebhook(secret, message("/help"));
+    await until(() => sent().length === 1);
+    assert.doesNotMatch(sent()[0].body.text, /\/category/);
+
+    bot.handleWebhook(secret, message("/category"));
+    await until(() => sent().length === 2);
+    assert.match(sent()[1].body.text, /Categories are not enabled/);
+    assert.match(sent()[1].body.text, /Allowed category IDs: \(none\)/);
+
+    bot.handleWebhook(secret, message("/category code"));
+    await until(() => sent().length === 3);
+    assert.match(sent()[2].body.text, /Categories are not enabled/);
+    assert.equal(chatCategories.size, 0);
+  });
+});
+
+test("sticky chat category propagates to new, follow-up and /new turns; auto resets to classifier", async () => {
+  const categories = testCategories();
+  await withBot(
+    async ({ bot, store, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+
+      bot.handleWebhook(secret, message("/category code"));
+      await until(() => sent().some((c) => /Category set to code/.test(c.body.text)));
+
+      // New conversation turn.
+      bot.handleWebhook(secret, message("write a helper"));
+      await until(() => store.list(10).length === 1);
+      const first = store.list(10).find((t) => t.prompt === "write a helper")!;
+      assert.equal(first.category, "code");
+      assert.equal(first.category_source, "user");
+      finish(store, first);
+
+      // Follow-up turn inherits the sticky override.
+      bot.handleWebhook(secret, message("now test it"));
+      await until(() => store.list(10).length === 2);
+      const follow = store.list(10).find((t) => t.prompt === "now test it")!;
+      assert.equal(follow.thread_id, first.id);
+      assert.equal(follow.category, "code");
+      assert.equal(follow.category_source, "user");
+      finish(store, follow);
+
+      // /new <prompt> uses the override too.
+      bot.handleWebhook(secret, message("/new fresh start"));
+      await until(() => store.list(10).length === 3);
+      const fresh = store.list(10).find((t) => t.prompt === "fresh start")!;
+      assert.equal(fresh.thread_id, null);
+      assert.equal(fresh.category, "code");
+      assert.equal(fresh.category_source, "user");
+      finish(store, fresh);
+
+      // /category auto leaves new tasks null so the runner classifies them.
+      bot.handleWebhook(secret, message("/category auto"));
+      await until(() => sent().some((c) => /override cleared/i.test(c.body.text)));
+      bot.handleWebhook(secret, message("/new auto turn"));
+      await until(() => store.list(10).length === 4);
+      const auto = store.list(10).find((t) => t.prompt === "auto turn")!;
+      assert.equal(auto.category, null);
+      assert.equal(auto.category_source, null);
+    },
+    { categories },
+  );
+});
+
+test("/category resolves real IDs before auto/clear/off aliases", async () => {
+  const categories = testCategories();
+  for (const id of ["auto", "clear", "off"]) {
+    categories.categories.push({
+      id,
+      description: `Category named ${id}.`,
+      model: "openrouter/test/text",
+      thinking_level: "low",
+      prompt_append: "",
+      tools: { allow: "*" },
+    });
+  }
+  await withBot(
+    async ({ bot, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+      const chatCategories = (bot as unknown as { chatCategories: Map<string, string | null> }).chatCategories;
+      for (const [index, id] of ["auto", "clear", "off"].entries()) {
+        bot.handleWebhook(secret, message(`/category ${id}`));
+        await until(() => sent().length === index + 1);
+        assert.match(sent()[index].body.text, new RegExp(`Category set to ${id}`));
+        assert.equal(chatCategories.get("42"), id);
+      }
+    },
+    { categories },
+  );
+});
+
+test("sticky chat category is isolated per chat", async () => {
+  const categories = testCategories();
+  await withBot(
+    async ({ bot, store, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+      const chatMessage = (chatId: number, text: string) => ({
+        update_id: updateId++,
+        message: { chat: { id: chatId }, text },
+      });
+      const chatCategories = (bot as unknown as { chatCategories: Map<string, string | null> }).chatCategories;
+
+      bot.handleWebhook(secret, chatMessage(42, "/category code"));
+      await until(() => sent().some((c) => /Category set to code/.test(c.body.text)));
+      bot.handleWebhook(secret, chatMessage(43, "/category question"));
+      await until(() => sent().some((c) => /Category set to question/.test(c.body.text)));
+
+      bot.handleWebhook(secret, chatMessage(42, "forty two prompt"));
+      await until(() => store.list(10).some((t) => t.prompt === "forty two prompt"));
+      bot.handleWebhook(secret, chatMessage(43, "forty three prompt"));
+      await until(() => store.list(10).some((t) => t.prompt === "forty three prompt"));
+
+      const task42 = store.list(10).find((t) => t.prompt === "forty two prompt")!;
+      const task43 = store.list(10).find((t) => t.prompt === "forty three prompt")!;
+      assert.equal(task42.origin, "telegram:42");
+      assert.equal(task42.category, "code");
+      assert.equal(task42.category_source, "user");
+      assert.equal(task43.origin, "telegram:43");
+      assert.equal(task43.category, "question");
+      assert.equal(task43.category_source, "user");
+
+      // Clearing one chat's override leaves the other chat untouched.
+      bot.handleWebhook(secret, chatMessage(42, "/category auto"));
+      await until(() => sent().some((c) => /override cleared/i.test(c.body.text)));
+      assert.equal(chatCategories.get("42"), null);
+      assert.equal(chatCategories.get("43"), "question");
+    },
+    { categories },
+    new Set(["42", "43"]),
+  );
+});
+
+test("task headers include the category ID and source when a category is set", async () => {
+  await withBot(async ({ bot, store, api }) => {
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    const classified = finish(
+      store,
+      createTask("q", { origin: "telegram:42", category: "question", category_source: "classifier" }),
+    );
+    await bot.notify(classified);
+    await until(() => sent().length === 1);
+    assert.match(sent()[0].body.text, /\[question \(classifier\)\]/);
+
+    // The source is HTML-escaped in the rendered Telegram message.
+    const weird = finish(
+      store,
+      createTask("w", {
+        origin: "telegram:42",
+        category: "question",
+        category_source: "<user&>" as unknown as Task["category_source"],
+      }),
+    );
+    await bot.notify(weird);
+    await until(() => sent().length === 2);
+    assert.match(sent()[1].body.text, /\[question \(&lt;user&amp;&gt;\)\]/);
+    assert.ok(!sent()[1].body.text.includes("<user&>"));
+
+    // With no category source only the category ID is shown.
+    const noSource = finish(
+      store,
+      createTask("n", { origin: "telegram:42", category: "code", category_source: null }),
+    );
+    await bot.notify(noSource);
+    await until(() => sent().length === 3);
+    assert.match(sent()[2].body.text, /\[code\]/);
+    assert.ok(!sent()[2].body.text.includes("[code ("));
+  });
+});
+
+const categoryVisionCaps = () =>
+  visionCaps({ "test/text": ["text"], "test/vision": ["text", "image"] });
+
+test("photo turns apply the sticky category and gate vision on the category model", async () => {
+  const files: Record<string, Buffer> = { "photos/img.bin": TG_PNG };
+  const categories = testCategories();
+  const caps = categoryVisionCaps();
+  await caps.refresh();
+
+  // Default model is text-only, but the selected category uses a vision model:
+  // the override both propagates onto the task and enables the image turn.
+  await withPhotoBot(
+    files,
+    caps,
+    "openrouter/test/text",
+    async ({ bot, store, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+      bot.handleWebhook(secret, message("/category code"));
+      await until(() => sent().some((c) => /Category set to code/.test(c.body.text)));
+
+      bot.handleWebhook(secret, {
+        update_id: updateId++,
+        message: {
+          chat: { id: 42 },
+          caption: "what is this?",
+          photo: [{ file_id: "img", width: 100, height: 100, file_size: 100 }],
+        },
+      });
+      await until(() => store.list(10).length === 1);
+      const first = store.list(10)[0];
+      assert.equal(first.category, "code");
+      assert.equal(first.category_source, "user");
+      assert.equal(first.uploads.length, 1);
+      finish(store, first);
+
+      // Follow-up image turn keeps the sticky category too.
+      bot.handleWebhook(secret, {
+        update_id: updateId++,
+        message: {
+          chat: { id: 42 },
+          caption: "and this one?",
+          photo: [{ file_id: "img", width: 100, height: 100, file_size: 100 }],
+        },
+      });
+      await until(() => store.list(10).length === 2);
+      const follow = store.list(10).find((t) => t.prompt === "and this one?")!;
+      assert.equal(follow.thread_id, first.id);
+      assert.equal(follow.category, "code");
+      assert.equal(follow.category_source, "user");
+    },
+    { categories },
+  );
+
+  // Default model is vision-capable, but the selected category uses a text-only
+  // model: the image turn must be rejected.
+  await withPhotoBot(
+    files,
+    caps,
+    "openrouter/test/vision",
+    async ({ bot, store, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+      bot.handleWebhook(secret, message("/category question"));
+      await until(() => sent().some((c) => /Category set to question/.test(c.body.text)));
+      bot.handleWebhook(secret, {
+        update_id: updateId++,
+        message: {
+          chat: { id: 42 },
+          photo: [{ file_id: "img", width: 100, height: 100, file_size: 100 }],
+        },
+      });
+      await until(() => sent().some((c) => /does not support images/.test(c.body.text)));
+      assert.equal(store.list(10).length, 0);
+    },
+    { categories },
+  );
+});
+
+test("photo turns work with categories disabled", async () => {
+  const files: Record<string, Buffer> = { "photos/img.bin": TG_PNG };
+  const caps = categoryVisionCaps();
+  await caps.refresh();
+
+  await withPhotoBot(
+    files,
+    caps,
+    "openrouter/test/vision",
+    async ({ bot, store, secret }) => {
+      bot.handleWebhook(secret, {
+        update_id: updateId++,
+        message: {
+          chat: { id: 42 },
+          caption: "no categories here",
+          photo: [{ file_id: "img", width: 100, height: 100, file_size: 100 }],
+        },
+      });
+      await until(() => store.list(10).length === 1);
+      const task = store.list(10)[0];
+      assert.equal(task.category, null);
+      assert.equal(task.category_source, null);
+      assert.equal(task.uploads.length, 1);
+    },
+  );
+});
+
+test("photo turns gate vision on the parent task's category model when no chat override is set", async () => {
+  const files: Record<string, Buffer> = { "photos/img.bin": TG_PNG };
+  const categories = testCategories();
+  const caps = categoryVisionCaps();
+  await caps.refresh();
+
+  await withPhotoBot(
+    files,
+    caps,
+    "openrouter/test/text",
+    async ({ bot, store, api, secret }) => {
+      const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+      const parent = finish(
+        store,
+        createTask("vision parent", { origin: "telegram:42", category: "code", category_source: "classifier" }),
+      );
+      bot.handleWebhook(secret, {
+        update_id: updateId++,
+        message: {
+          chat: { id: 42 },
+          caption: "follow up with image",
+          photo: [{ file_id: "img", width: 100, height: 100, file_size: 100 }],
+        },
+      });
+      await until(() => store.list(10).length === 2);
+      const child = store.list(10).find((t) => t.prompt === "follow up with image")!;
+      assert.equal(child.thread_id, parent.id);
+      assert.equal(child.uploads.length, 1);
+
+      // A parent with a text-only category model rejects the image turn.
+      bot.handleWebhook(secret, message("/new"));
+      await until(() => sent().some((c) => /Started a new conversation/.test(c.body.text)));
+      const isolated = finish(
+        store,
+        createTask("isolated text parent", {
+          origin: "telegram:42",
+          category: "question",
+          category_source: "classifier",
+        }),
+      );
+      assert.equal(isolated.category, "question");
+      const before = store.list(10).length;
+      bot.handleWebhook(secret, {
+        update_id: updateId++,
+        message: {
+          chat: { id: 42 },
+          caption: "text parent image",
+          photo: [{ file_id: "img", width: 100, height: 100, file_size: 100 }],
+          reply_to_message: { from: { id: 123, is_bot: true }, text: `${isolated.id}  succeeded\nok` },
+        },
+      });
+      await until(() => sent().some((c) => /does not support images/.test(c.body.text)));
+      assert.equal(store.list(10).length, before);
+    },
+    { categories },
+  );
+});
+

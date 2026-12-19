@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { loadCategories, type CategoriesConfig } from "./categories.ts";
 import { DEFAULT_MODEL, MODEL_WHITELIST } from "./models.ts";
 
 export interface Settings {
@@ -33,6 +34,10 @@ export interface Settings {
   unsafeNoSandbox: boolean;
   /** ISIDORE_TOOLS_URL: the tools authoring MCP endpoint workers connect to (builtin:tools). */
   toolsUrl: string | null;
+  /** Path to the categories config file; null => categories feature off. */
+  categoriesFile?: string | null;
+  /** Parsed/validated category definitions; null => categories feature off. */
+  categories?: CategoriesConfig | null;
 }
 
 function envInt(name: string, fallback: number): number {
@@ -83,6 +88,18 @@ export function writeAdminToken(stateDir: string, token: string): string {
   return path;
 }
 
+/**
+ * Default categories.json, resolved from src/ or dist/ to isidore/config/ (also
+ * /opt/isidore/config/ in Docker), with a fallback to the repo root config/.
+ */
+function defaultCategoriesFile(): string | null {
+  const candidates = [
+    resolve(import.meta.dirname, "..", "config", "categories.json"),
+    resolve(import.meta.dirname, "..", "..", "config", "categories.json"),
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
 export function loadSettings(): Settings {
   const stateDir = process.env.ISIDORE_STATE ?? "/state";
   // In dev the service runs from TypeScript sources (Node type stripping), so
@@ -98,6 +115,30 @@ export function loadSettings(): Settings {
   if (requestedModel && !models.includes(requestedModel)) {
     console.error(
       `isidore: ISIDORE_MODEL=${requestedModel} is not in the built-in model whitelist; using ${DEFAULT_MODEL}`,
+    );
+  }
+  // Categories are opt-in via config. An explicit ISIDORE_CATEGORIES_FILE must
+  // exist and validate (fail fast); otherwise use the repo default if present.
+  const envCategoriesFile = process.env.ISIDORE_CATEGORIES_FILE || null;
+  let categoriesFile: string | null = null;
+  let categories: CategoriesConfig | null = null;
+  if (envCategoriesFile) {
+    categoriesFile = envCategoriesFile;
+    categories = loadCategories(envCategoriesFile);
+  } else {
+    const fallback = defaultCategoriesFile();
+    if (fallback) {
+      categoriesFile = fallback;
+      categories = loadCategories(fallback);
+    }
+  }
+  if (categories && categoriesFile) {
+    console.error(
+      `isidore: categories loaded from ${categoriesFile} (${categories.categories.length} categories, default ${categories.default_category})`,
+    );
+  } else {
+    console.error(
+      "isidore: categories disabled (no categories config found; set ISIDORE_CATEGORIES_FILE to enable)",
     );
   }
   const settings: Settings = {
@@ -128,6 +169,8 @@ export function loadSettings(): Settings {
     sandboxBin: process.env.ISIDORE_SANDBOX_BIN ?? "/usr/local/bin/isidore-sandbox",
     unsafeNoSandbox: process.env.ISIDORE_UNSAFE_NO_SANDBOX === "1",
     toolsUrl: process.env.ISIDORE_TOOLS_URL || null,
+    categoriesFile,
+    categories,
   };
   // Always publish the effective token (env-provided or generated) so the
   // scheduler can read it from the shared volume.

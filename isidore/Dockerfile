@@ -51,6 +51,7 @@ RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src ./src
 COPY templates ./templates
+COPY config ./config
 # Build stamp from launch.sh. Referencing it in the RUN below means a changed
 # source tree always re-runs the build (even if COPY cache is stale), and the
 # label lets the deploy verify the image it is about to run.

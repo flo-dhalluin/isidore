@@ -1,15 +1,38 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { filterTools, findCategory, type CategoriesConfig, type CategorySource } from "./categories.ts";
+import { buildHistoryExcerpt, classifyTurn, type HistoryTurn } from "./classifier.ts";
 import type { CollectionRegistry } from "./collections.ts";
 import type { CredentialStore, ToolCredentialValue, ToolCredentials } from "./credentials.ts";
 import { MAX_APPROVAL_TIMEOUT_S, type ApprovalStore } from "./approvals.ts";
+import type { ModelCapabilities } from "./model-capabilities.ts";
 import { createTask, isDone, rootId, type Task, type TaskStore, utcnow } from "./store.ts";
 import { stageToolCache } from "./tool-cache.ts";
 import { TokenRegistry } from "./tokens.ts";
 import { builtinManifests, type ResolvedTool, type ToolManifest, type ToolRegistry } from "./tools.ts";
 import { materializeFileUploads, uploadPath, type AttachedFile } from "./uploads.ts";
 import { MAX_EVENT_TEXT } from "./limits.ts";
+
+/** Input to the category classifier (structural compatibility with classifier.ts). */
+export interface ClassifierInput {
+  prompt: string;
+  history: HistoryTurn[];
+  currentCategory: string | null;
+  categories: CategoriesConfig;
+  apiKey: string | null;
+  imageCount: number;
+}
+
+/** Result of classifying one turn; a fallback carries `warning` and source "default". */
+export interface ClassifierResult {
+  category: string;
+  confidence: number;
+  source?: string;
+  warning?: string;
+}
+
+export type ClassifierFn = (input: ClassifierInput) => Promise<ClassifierResult>;
 
 export interface RunnerOptions {
   store: TaskStore;
@@ -74,6 +97,12 @@ export interface RunnerOptions {
    * budget. Defaults to 15s; injectable for tests.
    */
   interruptGraceMs?: number;
+  /** Parsed categories config; null/undefined disables category dispatch. */
+  categories?: CategoriesConfig | null;
+  /** Classifier implementation; defaults to classifier.ts classifyTurn. */
+  classifier?: ClassifierFn;
+  /** Model vision capability source; when set, image turns fail closed if unknown/unsupported. */
+  capabilities?: ModelCapabilities;
 }
 
 export interface WorkerImage {
@@ -101,6 +130,12 @@ export interface WorkerRequest {
   prompt: string;
   model: string | null;
   sessionId: string;
+  /** Explicit thinking level override from the selected category. */
+  thinkingLevel?: string | null;
+  /** Extra system-prompt sections (category prompt_append). */
+  appendSystemPrompt?: string[];
+  /** Selected category id, for the additive `category` JSONL event. */
+  category?: string | null;
   /**
    * OpenRouter key, delivered via stdin instead of the exec environment:
    * /proc/self/environ reflects the EXEC-time env, so a key passed in env
@@ -126,6 +161,14 @@ export interface WorkerRequest {
    * gate (a tool declaring requires_approval then fails closed).
    */
   serviceUrl?: string | null;
+  taskToken?: string | null;
+  taskOrigin?: string | null;
+}
+
+export interface WorkerRequestExtras {
+  thinkingLevel?: string | null;
+  appendSystemPrompt?: string[];
+  category?: string | null;
 }
 
 export function buildWorkerRequest(
@@ -139,7 +182,19 @@ export function buildWorkerRequest(
   serviceUrl?: string | null,
   taskToken?: string | null,
   taskOrigin?: string | null,
+  thinkingLevelOrExtras?: string | null | WorkerRequestExtras,
+  appendSystemPrompt?: string[],
+  category?: string | null,
 ): WorkerRequest {
+  const extras: WorkerRequestExtras =
+    thinkingLevelOrExtras !== null &&
+    typeof thinkingLevelOrExtras === "object"
+      ? thinkingLevelOrExtras
+      : {
+          ...(thinkingLevelOrExtras !== undefined ? { thinkingLevel: thinkingLevelOrExtras } : {}),
+          ...(appendSystemPrompt !== undefined ? { appendSystemPrompt } : {}),
+          ...(category !== undefined ? { category } : {}),
+        };
   return {
     prompt: task.prompt,
     model: task.model ?? model,
@@ -152,6 +207,9 @@ export function buildWorkerRequest(
     ...(serviceUrl ? { serviceUrl } : {}),
     ...(taskToken ? { taskToken } : {}),
     ...(taskOrigin ? { taskOrigin } : {}),
+    ...(extras.thinkingLevel !== undefined ? { thinkingLevel: extras.thinkingLevel } : {}),
+    ...(extras.appendSystemPrompt !== undefined ? { appendSystemPrompt: extras.appendSystemPrompt } : {}),
+    ...(extras.category !== undefined ? { category: extras.category } : {}),
   };
 }
 
@@ -420,6 +478,9 @@ export class Runner {
   private readonly mcpProxyBaseUrl: string | null;
   private readonly approvals: ApprovalStore | null;
   private readonly interruptGraceMs: number;
+  private readonly categories: CategoriesConfig | null;
+  private readonly classifier: ClassifierFn;
+  private readonly capabilities: ModelCapabilities | null;
   private readonly procs = new Map<string, ChildProcess>();
   /** Tasks with an interrupt in flight (SIGUSR2 sent, worker settling). */
   private readonly interrupts = new Set<string>();
@@ -453,6 +514,9 @@ export class Runner {
     this.mcpProxyBaseUrl = options.mcpProxyBaseUrl ?? null;
     this.approvals = options.approvals ?? null;
     this.interruptGraceMs = options.interruptGraceMs ?? 15_000;
+    this.categories = options.categories ?? null;
+    this.classifier = options.classifier ?? (classifyTurn as unknown as ClassifierFn);
+    this.capabilities = options.capabilities ?? null;
     this.sweepToolCacheStaging();
     if (this.unsafeNoSandbox) {
       console.error("======================================================================");
@@ -616,6 +680,199 @@ export class Runner {
   /** Post-run workspace scan mode; off only when explicitly set to "off". */
   private workspaceScanMode(): "warn" | "off" {
     return this.baseEnv.ISIDORE_CREDENTIAL_WORKSPACE_SCAN === "off" ? "off" : "warn";
+  }
+
+  /** Whether the reclassify policy wants a classifier call on this 1-based turn. */
+  private shouldClassifyTurn(config: CategoriesConfig, turn: number): boolean {
+    if (config.classifier.reclassify === "first-turn") return turn === 1;
+    if (config.classifier.reclassify === "every-n-turns") {
+      const every = Math.max(1, Math.trunc(config.classifier.n_turns || 1));
+      return (turn - 1) % every === 0;
+    }
+    return true; // every-turn
+  }
+
+  /** Find an inherited category on a parent conversation/lineage task. */
+  private findInheritedCategory(config: CategoriesConfig, parentId: string): string | null {
+    let id: string | null = parentId;
+    const seen = new Set<string>();
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const parent = this.store.get(id);
+      if (!parent) break;
+      if (parent.category && findCategory(config, parent.category)) return parent.category;
+      const latest = [...this.store.thread(rootId(parent))]
+        .reverse()
+        .find((turn) => turn.id !== parent.id && turn.category && findCategory(config, turn.category));
+      if (latest?.category && findCategory(config, latest.category)) return latest.category;
+      id = parent.inherited_from;
+    }
+    return null;
+  }
+
+  /** Cross-conversation parent link (task.parent_id when not a same-thread followup). */
+  private crossThreadParentId(task: Task): string | null {
+    if (!task.parent_id) return null;
+    if (task.parent_id === rootId(task)) return null;
+    const parent = this.store.get(task.parent_id);
+    if (!parent) return null;
+    if (rootId(parent) === rootId(task)) return null;
+    return parent.id;
+  }
+
+  /** Build the minimal prior-turn history passed to the classifier. */
+  private buildHistory(prior: Task[], maxChars: number): HistoryTurn[] {
+    const turns: HistoryTurn[] = prior.map((turn) => ({
+      prompt: turn.prompt,
+      output: turn.output,
+      imageCount: (Array.isArray(turn.uploads) ? turn.uploads : []).filter(
+        (upload) => upload.kind !== "file",
+      ).length,
+    }));
+    // Keep the array genuinely bounded, not just the rendered excerpt: drop
+    // the oldest turns until their full (untruncated) transcript fits the
+    // configured character budget. Never send unbounded history to an
+    // injected classifier.
+    const trimmed = [...turns];
+    const fullLength = (items: HistoryTurn[]): number =>
+      buildHistoryExcerpt(items, Number.MAX_SAFE_INTEGER).length;
+    while (trimmed.length > 0 && fullLength(trimmed) > maxChars) {
+      trimmed.shift();
+    }
+    return trimmed;
+  }
+
+  /**
+   * Category dispatch for one turn (Wave 2): user override > lineage inheritance >
+   * classifier (subject to the reclassify policy and switch hysteresis) > default.
+   * Persists task.category/category_source and appends fallback warnings.
+   */
+  private async dispatchCategory(task: Task): Promise<void> {
+    const config = this.categories;
+    if (!config) return;
+    const valid = (id: string | null | undefined): id is string =>
+      typeof id === "string" && findCategory(config, id) !== undefined;
+    const persist = (category: string, source: CategorySource): void => {
+      task.category = category;
+      task.category_source = source;
+      this.store.update(task);
+      this.notify(task);
+    };
+
+    // 1. Explicit user selection is authoritative and never reclassified.
+    if (task.category && task.category_source === "user") return;
+
+    // 2. Lineage inheritance: a cross-conversation child (admin/scheduler
+    //    `conversation_id` or a cross-thread parent) inherits its parent's
+    //    category. Same-thread followups are NOT authoritative inherited
+    //    tasks: they run the reclassify policy below.
+    const lineageParentId = task.inherited_from || this.crossThreadParentId(task);
+    if (valid(task.category) && task.category_source === "inherited" && lineageParentId) return;
+    if (lineageParentId) {
+      const inherited = this.findInheritedCategory(config, lineageParentId);
+      if (inherited) {
+        persist(inherited, "inherited");
+        return;
+      }
+    }
+
+    const prior = this.store.thread(rootId(task)).filter((entry) => entry.id !== task.id);
+    const turn = prior.length + 1;
+    const priorCategorized = [...prior].reverse().find((entry) => valid(entry.category));
+    const currentCategory = valid(task.category)
+      ? task.category
+      : priorCategorized?.category && valid(priorCategorized.category)
+        ? priorCategorized.category
+        : null;
+    const currentSource: CategorySource | null = valid(task.category)
+      ? task.category_source
+      : priorCategorized?.category_source ?? null;
+
+    if (!this.shouldClassifyTurn(config, turn)) {
+      if (currentCategory) persist(currentCategory, "inherited");
+      else persist(config.default_category, "default");
+      return;
+    }
+
+    const history = this.buildHistory(prior, config.classifier.max_context_chars);
+    const imageCount = (Array.isArray(task.uploads) ? task.uploads : []).filter(
+      (upload) => upload.kind !== "file",
+    ).length;
+    // Retaining the current category never manufactures "user" provenance:
+    // explicit user selection is already handled in step 1, so any "user"
+    // inherited from a prior turn becomes "inherited" here.
+    const retainSource = (raw: CategorySource | null | undefined): CategorySource =>
+      raw === "classifier" || raw === "default" || raw === "inherited"
+        ? raw
+        : raw === "user"
+          ? "inherited"
+          : "classifier";
+    let result: ClassifierResult;
+    try {
+      result = await this.classifier({
+        prompt: task.prompt,
+        history,
+        currentCategory,
+        categories: config,
+        apiKey: this.baseEnv.OPENROUTER_API_KEY ?? null,
+        imageCount,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result = {
+        category: currentCategory ?? config.default_category,
+        confidence: 0,
+        source: currentCategory ? retainSource(currentSource) : "default",
+        warning: `classifier_error: ${message}`,
+      };
+    }
+
+    const warnings: string[] = [];
+    const rawCategory = result && typeof result.category === "string" ? result.category : "";
+    const confidence =
+      result && typeof result.confidence === "number" && Number.isFinite(result.confidence)
+        ? result.confidence
+        : 0;
+    let suggested = rawCategory;
+    // A classifier (including an injected ClassifierFn) may only produce
+    // classifier/default/inherited provenance — never "user".
+    let source: CategorySource =
+      result?.source === "fallback"
+        ? "default"
+        : result?.source === "default" || result?.source === "inherited"
+          ? result.source
+          : "classifier";
+    if (result?.warning) warnings.push(String(result.warning));
+    if (!valid(suggested)) {
+      const fallback = currentCategory ?? config.default_category;
+      warnings.push(
+        `classifier_fallback: unknown category ${JSON.stringify(rawCategory)}; using ${fallback}`,
+      );
+      suggested = fallback;
+      source = "default";
+    }
+
+    // Hysteresis: keep the current category unless a different one clears the
+    // configured switch threshold.
+    let chosen = suggested;
+    let chosenSource: CategorySource = source;
+    if (currentCategory && suggested !== currentCategory) {
+      if (confidence >= config.classifier.switch_threshold) {
+        chosen = suggested;
+        chosenSource = source;
+      } else {
+        chosen = currentCategory;
+        chosenSource = retainSource(currentSource);
+      }
+    }
+    if (source === "default" && !result?.warning) {
+      warnings.push(`classifier_fallback: using ${chosen} (confidence ${confidence})`);
+    }
+    for (const warning of warnings) {
+      task.warnings.push(warning);
+      console.error(`isidore: ${warning}`);
+    }
+    persist(chosen, chosenSource);
   }
 
   /**
@@ -933,14 +1190,37 @@ export class Runner {
     this.store.update(task);
     this.notify(task);
 
-    const resolved = this.resolveTools(task);
+    // Category dispatch must run before tool/model selection so the chosen
+    // category drives filtering, model, thinking level and prompt append.
+    await this.dispatchCategory(task);
+    if (isDone(task)) return;
+    const categoryDef = this.categories ? findCategory(this.categories, task.category) : undefined;
+    const effectiveModel = task.model ?? categoryDef?.model ?? this.model;
+    const uploads = Array.isArray(task.uploads) ? task.uploads : [];
+    // Vision gating happens service-side, before any token is minted or worker
+    // spawned; unknown/unavailable capabilities fail closed (null or false).
+    if (uploads.some((upload) => upload.kind !== "file") && this.capabilities) {
+      await this.capabilities.ensureFresh();
+      const vision = this.capabilities.supportsVision(effectiveModel);
+      if (vision === false) {
+        throw new Error(`Model ${effectiveModel ?? "(default)"} does not support image inputs`);
+      }
+      if (vision === null) {
+        throw new Error(
+          `Cannot verify image support for ${effectiveModel ?? "(default)"} right now (model capabilities unavailable)`,
+        );
+      }
+    }
+    // Category tool filtering shrinks the resolved set BEFORE credential
+    // resolution, MCP proxy rewriting and tool-cache staging, so filtered-out
+    // tools never receive credentials or cache copies.
+    const resolved = filterTools(this.resolveTools(task), categoryDef);
     const credentialWarnings: string[] = [];
     const toolCredentials = this.resolveToolCredentials(resolved, credentialWarnings);
     this.rewriteMcpProxies(resolved, credentialWarnings);
     task.warnings.push(...credentialWarnings);
     for (const warning of credentialWarnings) console.error(`isidore: ${warning}`);
     stageToolCache(this.registry, this.toolCacheRoot, rootId(task), resolved, new Set(Object.keys(toolCredentials)));
-    const uploads = Array.isArray(task.uploads) ? task.uploads : [];
     // File attachments (kind "file") are copied into <workspace>/uploads/
     // service-side, before the sandbox starts; the prompt is annotated with
     // their paths. Images keep the base64-over-stdin path (never on disk in
@@ -961,7 +1241,7 @@ export class Runner {
     const taskOrigin = task.origin || "web";
     const request = buildWorkerRequest(
       attachedFiles.length > 0 ? { ...task, prompt: withAttachedFilesNote(task.prompt, attachedFiles) } : task,
-      this.model,
+      effectiveModel,
       this.baseEnv.OPENROUTER_API_KEY ?? null,
       resolved,
       images,
@@ -972,6 +1252,11 @@ export class Runner {
       this.mcpProxyBaseUrl,
       token,
       taskOrigin,
+      {
+        thinkingLevel: categoryDef?.thinking_level ?? null,
+        appendSystemPrompt: categoryDef?.prompt_append ? [categoryDef.prompt_append] : undefined,
+        category: categoryDef?.id ?? null,
+      },
     );
     // In dev the worker is TypeScript; Node runs it with type stripping.
     const workerArgs = this.workerScript.endsWith(".ts")
@@ -1090,8 +1375,11 @@ export class Runner {
     };
     armTaskTimer();
 
+    let workerInterrupted = false;
     try {
-      await this.consumeJson(task, proc, onApprovalWait);
+      await this.consumeJson(task, proc, onApprovalWait, () => {
+        workerInterrupted = true;
+      });
     } finally {
       if (timer) clearTimeout(timer);
       if (approvalWatchdog) clearTimeout(approvalWatchdog);
@@ -1101,7 +1389,7 @@ export class Runner {
       this.procs.delete(task.id);
       // Any approval still pending for this task can never be consumed now.
       this.approvals?.cancelForTask(task.id, "task finished");
-      this.finalise(task, proc.exitCode, proc.signalCode, timedOut);
+      this.finalise(task, proc.exitCode, proc.signalCode, timedOut, workerInterrupted);
       this.interrupts.delete(task.id);
     }
   }
@@ -1115,6 +1403,7 @@ export class Runner {
     task: Task,
     proc: ChildProcess,
     onApprovalWait?: (phase: "start" | "end", approvalId: string) => void,
+    onInterrupted?: () => void,
   ): Promise<void> {
     return new Promise((resolve) => {
       let buffer = "";
@@ -1133,6 +1422,17 @@ export class Runner {
 
       const handle = (record: Record<string, unknown>): void => {
         const kind = record.type;
+        // Additive category event: { type: "category", id, confidence, source }.
+        // The category was already dispatched and persisted by the runner;
+        // worker stdout is untrusted, so ignore `source` entirely and only
+        // accept an echo of the already-dispatched category. Never let the
+        // worker overwrite category/provenance (or inject one when disabled).
+        if (kind === "category") {
+          // Categories disabled -> ignore entirely. Enabled -> only an echo of
+          // the already-dispatched category would be acceptable, and even then
+          // there is nothing to change (category_source stays server-owned).
+          return;
+        }
         // Additive worker event (not a Pi session event): a bound command tool
         // left a secret under the workspace. Detection only; the secret is
         // treated as compromised and must be rotated, never silently scrubbed.
@@ -1178,10 +1478,11 @@ export class Runner {
         if (kind === "interrupted") {
           // Additive worker event (issue #36): the agent loop was aborted by
           // a graceful interrupt. Partial output and the session transcript
-          // are already persisted; the turn ends cancelled, not failed.
-          task.status = "cancelled";
-          task.finished_at = utcnow();
-          persist(true);
+          // are already persisted. Defer the terminal status to finalise()
+          // so `done` never becomes observable before exit_code is recorded
+          // (and a worker that emits this then hangs still hits the grace
+          // timer instead of looking already-cancelled).
+          onInterrupted?.();
           return;
         }
         if (kind === "tool_execution_start") {
@@ -1261,13 +1562,22 @@ export class Runner {
     });
   }
 
-  private finalise(task: Task, exitCode: number | null, signalCode: NodeJS.Signals | null, timedOut: boolean): void {
+  private finalise(
+    task: Task,
+    exitCode: number | null,
+    signalCode: NodeJS.Signals | null,
+    timedOut: boolean,
+    workerInterrupted = false,
+  ): void {
     this.tokens.revoke(task.id);
     task.exit_code = exitCode;
     if (!task.finished_at) task.finished_at = utcnow();
     if (task.status === "cancelled") {
       // keep
-    } else if (this.interrupts.has(task.id) && (exitCode === 0 || signalCode === "SIGUSR2")) {
+    } else if (
+      workerInterrupted ||
+      (this.interrupts.has(task.id) && (exitCode === 0 || signalCode === "SIGUSR2"))
+    ) {
       // Interrupted turn: the worker exited cleanly (or died from SIGUSR2
       // without a handler — an older worker). Either way the user stopped
       // it; that is a cancellation, not a failure.

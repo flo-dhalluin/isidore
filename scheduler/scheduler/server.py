@@ -132,6 +132,15 @@ def _reply_to(ctx: Context | None) -> str | None:
     return _telegram_reply_to((headers or {}).get(ORIGIN_HEADER, ""))
 
 
+def _category(value: object) -> str | None:
+    """Validate an optional task category: None or a non-empty string."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("category must be a non-empty string")
+    return value.strip()
+
+
 def _is_admin(ctx: Context | None) -> bool:
     """True when the MCP call carries the admin Bearer SCHEDULER_TOKEN."""
     headers = ctx.headers if ctx is not None else None
@@ -165,6 +174,9 @@ async def schedule_task(
         Field(description="Recurring interval, e.g. '30m', '2h', '1d' (mutually exclusive with at)"),
     ] = None,
     model: Annotated[str | None, Field(description="Optional model override for the task")] = None,
+    category: Annotated[
+        str | None, Field(description="Optional task category for spawned tasks")
+    ] = None,
     ctx: Context | None = None,
 ) -> str:
     """Schedule a task: one-shot at `at`, or recurring every `every`."""
@@ -177,6 +189,7 @@ async def schedule_task(
             at=at,
             every=every,
             model=model,
+            category=_category(category),
             origin="tool",
             reply_to=_reply_to(ctx),
             conversation_id=scope.root_id if scope else None,
@@ -308,6 +321,7 @@ async def api_schedules(request: Request) -> Response:
             at=body.get("at") or None,
             every=body.get("every") or None,
             model=body.get("model") or None,
+            category=_category(body.get("category")),
             origin=str(body.get("origin") or "isidore"),
             # REST-created schedules route results back to the caller's origin
             # (e.g. a Telegram chat) exactly like the MCP schedule_task path.

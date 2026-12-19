@@ -44,14 +44,18 @@ class IsidoreClient:
         token = self._effective_token()
         return {"Authorization": f"Bearer {token}"} if token else {}
 
-    async def create_task(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+    async def create_task(
+        self, prompt: str, *, category: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"prompt": prompt, "origin": kwargs.pop("origin", "scheduler")}
-        # conversation_id (lineage): forwarded only when truthy so legacy
-        # schedules without a conversation produce the exact same payload.
+        # conversation_id (lineage) and category: forwarded only when truthy so
+        # legacy schedules produce the exact same payload.
         for key in ("model", "schedule_id", "conversation_id"):
             value = kwargs.pop(key, None)
             if value:
                 payload[key] = value
+        if category:
+            payload["category"] = category
         try:
             response = await self._client.post(
                 f"{self.base_url}/api/tasks", json=payload, headers=self._headers()

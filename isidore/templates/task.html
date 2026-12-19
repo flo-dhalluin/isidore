@@ -22,6 +22,7 @@
   .inner { max-width: 860px; margin: 0 auto; padding: 1.5rem 1rem 2rem; display: grid; gap: 1.2rem; }
   .turn { border-top: 1px solid var(--line); padding-top: 1rem; }
   .turn:first-child { border-top: 0; padding-top: 0; }
+  .turn-head { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
   .who { color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .1em; }
   .prompt { margin: .3rem 0 0; white-space: pre-wrap; word-break: break-word; }
   .ask { background: rgba(127,127,127,.1); border-left: 3px solid var(--accent); padding: .6rem .8rem; }
@@ -136,6 +137,7 @@
     <div class="upload-chips" id="upload-chips"></div>
     <div class="row">
       <select class="grow" id="model-select" hidden></select>
+      <select id="category-select" hidden title="Task category for this turn"></select>
       <input class="grow" id="model-input" placeholder="model override (optional)">
       <button type="button" class="ghost" id="attach-btn">Attach image</button>
       <button type="button" class="ghost" id="attach-file-btn" title="Attach any file (CSV, Excel, document, ...) to the agent's working directory">Attach file</button>
@@ -373,6 +375,20 @@ function chosenModel() {
   return modelPicker ? (modelPicker.value || null) : ($("model-input").value || null);
 }
 
+function setupCategoryPicker(info) {
+  const categories = Array.isArray(info.categories) ? info.categories : [];
+  const select = $("category-select");
+  if (!categories.length) {
+    select.hidden = true;
+    select.innerHTML = "";
+    return;
+  }
+  const defaultCategory = info.default_category ? ` (default: ${info.default_category})` : "";
+  select.innerHTML = `<option value="">Auto / inherit${esc(defaultCategory)}</option>` + categories.map((category) =>
+    `<option value="${esc(category.id)}" title="${esc(category.description || "")}">${esc(category.id)}</option>`).join("");
+  select.hidden = false;
+}
+
 /** Conversation-scoped optional extensions: toggling updates the root task for future turns. */
 async function toggleConversationExtension(name, enabled) {
   const verb = enabled ? "enable" : "disable";
@@ -493,7 +509,10 @@ function turn(task) {
   return `
     <article class="turn">
       <section class="ask">
-        <span class="who">you</span>
+        <div class="turn-head">
+          <span class="who">you</span>
+          ${task.category ? `<span class="badge" title="${esc(task.category_source || "category")}">${esc(task.category)}${task.category_source ? ` · ${esc(task.category_source)}` : ""}</span>` : ""}
+        </div>
         <p class="prompt">${esc(task.prompt)}</p>
         ${uploadList(task)}
       </section>
@@ -585,6 +604,7 @@ function render(data) {
     : "answers keep this conversation's workspace and session · Ctrl+Enter to send";
   // Re-render only when something changed, so reading/scrolling is not disturbed.
   const sig = data.turns.map((t) => [t.id, t.status, t.output.length, t.error || "",
+    t.category || "", t.category_source || "",
     (t.tool_calls || []).map((c) => c.name + c.status).join(","),
     (t.artifacts || []).map((a) => a.id).join(","),
     (t.uploads || []).map((u) => u.id).join(",")].join(":")).join("|");
@@ -650,6 +670,8 @@ $("ask").onsubmit = async (ev) => {
     const uploads = pendingImages.length ? await uploadPendingImages() : [];
     const files = pendingFiles.length ? await uploadPendingFiles() : [];
     const payload = {prompt: text, model: chosenModel()};
+    const category = $("category-select").value;
+    if (category) payload.category = category;
     if (uploads.length) payload.uploads = uploads;
     if (files.length) payload.files = files;
     await api("/api/tasks/" + encodeURIComponent(last.id) + "/followup",
@@ -694,7 +716,11 @@ $("delete").onclick = async () => {
 };
 
 (async () => {
-  try { setupModelPicker(await api("/api/info")); } catch (e) { /* keep free text */ }
+  try {
+    const info = await api("/api/info");
+    setupModelPicker(info);
+    setupCategoryPicker(info);
+  } catch (e) { /* keep free text */ }
   await refreshExtensions();
   refresh();
   setInterval(refresh, 2000);

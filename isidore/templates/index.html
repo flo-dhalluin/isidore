@@ -109,6 +109,7 @@
         <div class="upload-chips" id="upload-chips"></div>
         <div class="row">
           <select id="model-select" hidden></select>
+          <select id="category-select" hidden title="Task category"></select>
           <input id="model-input" placeholder="model (optional, e.g. openrouter/anthropic/claude-sonnet-4)">
           <button type="button" class="ghost" id="attach-btn">Attach image</button>
           <button type="button" class="ghost" id="attach-file-btn" title="Attach any file (CSV, Excel, document, ...) to the agent's working directory">Attach file</button>
@@ -351,6 +352,20 @@ function chosenModel() {
   return modelPicker ? (modelPicker.value || null) : ($("model-input").value || null);
 }
 
+function setupCategoryPicker(info) {
+  const categories = Array.isArray(info.categories) ? info.categories : [];
+  const select = $("category-select");
+  if (!categories.length) {
+    select.hidden = true;
+    select.innerHTML = "";
+    return;
+  }
+  const defaultCategory = info.default_category ? ` (default: ${info.default_category})` : "";
+  select.innerHTML = `<option value="">Auto${esc(defaultCategory)}</option>` + categories.map((category) =>
+    `<option value="${esc(category.id)}" title="${esc(category.description || "")}">${esc(category.id)}</option>`).join("");
+  select.hidden = false;
+}
+
 async function api(path, opts) {
   const headers = {"Content-Type": "application/json"};
   if (TOKEN) headers["Authorization"] = "Bearer " + TOKEN;
@@ -406,6 +421,7 @@ function render(tasks) {
       <header>
         <span class="id">${esc(root)}</span>
         <span class="status ${esc(t.status)}">${spinner(t.status)}${esc(t.status)}</span>
+        ${t.category ? `<span class="badge" title="${esc(t.category_source || "category")}">${esc(t.category)}${t.category_source ? ` · ${esc(t.category_source)}` : ""}</span>` : ""}
         ${turns.length > 1 ? `<span class="badge">${turns.length} turns</span>` : ""}
         ${imgCount ? `<span class="badge">${imgCount} image${imgCount === 1 ? "" : "s"}</span>` : ""}
         ${attCount ? `<span class="badge">${attCount} attached</span>` : ""}
@@ -601,6 +617,8 @@ $("run").onsubmit = async (ev) => {
     const uploads = pendingImages.length ? await uploadPendingImages() : [];
     const files = pendingFiles.length ? await uploadPendingFiles() : [];
     const payload = {prompt: $("prompt").value, model: chosenModel()};
+    const category = $("category-select").value;
+    if (category) payload.category = category;
     if (uploads.length) payload.uploads = uploads;
     if (files.length) payload.files = files;
     const extensions = [...document.querySelectorAll("#ext-options input[type=checkbox]:checked")].map((el) => el.value);
@@ -627,6 +645,7 @@ $("prompt").addEventListener("keydown", (ev) => {
     scheduler = !!info.scheduler;
     $("schedules").hidden = !scheduler;
     setupModelPicker(info);
+    setupCategoryPicker(info);
     setupOptionalExtensions(info);
   } catch (e) { /* no scheduler info: keep the section hidden */ }
   refresh();

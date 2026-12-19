@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server.ts";
 import { TOKEN_COOKIE } from "../src/auth.ts";
+import type { CategoriesConfig } from "../src/categories.ts";
+import type { ClassifierFn } from "../src/runner.ts";
 import { tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, type Settings } from "../src/config.ts";
 import { MAX_FILE_BYTES, MAX_UPLOAD_BYTES } from "../src/limits.ts";
 import { ModelCapabilities } from "../src/model-capabilities.ts";
@@ -504,6 +506,97 @@ test("schedules proxy forwards a telegram task's origin as reply_to", async () =
     // A plain admin request has no task origin, so no reply_to is forwarded.
     await app.inject({ method: "POST", url: "/api/schedules", headers: adminAuth, payload: { prompt: "p", at: "+1h" } });
     assert.equal(bodies[1].reply_to, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schedules proxy validates and forwards categories", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  settings.schedulerUrl = "http://scheduler.test";
+  settings.schedulerToken = "sched-admin";
+  settings.categories = serverCategories();
+  const { app } = await createApp(settings);
+
+  const bodies: Record<string, unknown>[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: any, init: any = {}) => {
+    if ((init.method ?? "GET") === "POST") bodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: "s_new", prompt: "p" }), { status: 201, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  try {
+    const valid = await app.inject({
+      method: "POST",
+      url: "/api/schedules",
+      headers: adminAuth,
+      payload: { prompt: "p", at: "+1h", category: "question" },
+    });
+    assert.equal(valid.statusCode, 201);
+    assert.equal(bodies[0].category, "question");
+
+    const omitted = await app.inject({
+      method: "POST",
+      url: "/api/schedules",
+      headers: adminAuth,
+      payload: { prompt: "q", at: "+1h" },
+    });
+    assert.equal(omitted.statusCode, 201);
+    assert.equal(bodies[1].category, undefined);
+
+    const sentBeforeErrors = bodies.length;
+    const unknown = await app.inject({
+      method: "POST",
+      url: "/api/schedules",
+      headers: adminAuth,
+      payload: { prompt: "p", at: "+1h", category: "ghost" },
+    });
+    assert.equal(unknown.statusCode, 400);
+    assert.match(unknown.json().error, /unknown category: ghost/);
+
+    const nonString = await app.inject({
+      method: "POST",
+      url: "/api/schedules",
+      headers: adminAuth,
+      payload: { prompt: "p", at: "+1h", category: 42 },
+    });
+    assert.equal(nonString.statusCode, 400);
+    assert.match(nonString.json().error, /category must be a string/);
+    assert.equal(bodies.length, sentBeforeErrors);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schedules proxy rejects a category when categories are disabled", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  settings.schedulerUrl = "http://scheduler.test";
+  settings.schedulerToken = "sched-admin";
+  const { app } = await createApp(settings);
+
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ id: "s_new", prompt: "p" }), { status: 201, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  try {
+    const disabled = await app.inject({
+      method: "POST",
+      url: "/api/schedules",
+      headers: adminAuth,
+      payload: { prompt: "p", at: "+1h", category: "question" },
+    });
+    assert.equal(disabled.statusCode, 400);
+    assert.match(disabled.json().error, /categories are disabled/);
+    assert.equal(calls, 0);
   } finally {
     globalThis.fetch = originalFetch;
     await app.close();
@@ -1458,6 +1551,354 @@ test("file attachments: staging, workspace copy, no vision gating, reuse, scopin
     const del = await app.inject({ method: "DELETE", url: `/api/tasks/${task.id}`, headers: adminAuth });
     assert.equal(del.statusCode, 204);
     assert.ok(!existsSync(join(uploadsDir(settings), task.id)));
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// --- Wave 2: categories, reclassification, vision gating ---
+
+function serverCategories(overrides: Partial<CategoriesConfig> = {}): CategoriesConfig {
+  return {
+    version: 1,
+    default_category: "basic-agentic",
+    classifier: {
+      model: MODEL_WHITELIST[1],
+      timeout_ms: 8000,
+      max_context_chars: 4000,
+      reclassify: "every-turn",
+      n_turns: 3,
+      switch_threshold: 0.7,
+    },
+    categories: [
+      {
+        id: "question",
+        description: "Answer questions.",
+        model: MODEL_WHITELIST[0],
+        thinking_level: "low",
+        prompt_append: "Be concise.",
+        tools: { allow: "*" },
+      },
+      {
+        id: "basic-agentic",
+        description: "Do one action.",
+        model: MODEL_WHITELIST[1],
+        thinking_level: "medium",
+        prompt_append: "Act.",
+        tools: { allow: "*" },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("categories disabled/unknown requests are rejected with 400; whitelist parity", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  const { app } = await createApp(settings);
+  try {
+    const disabled = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "hi", category: "question" },
+    });
+    assert.equal(disabled.statusCode, 400);
+    assert.match(disabled.json().error, /categories are disabled/);
+
+    const root = await makeTask(app, "root");
+    const disabledFollowup = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${root.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "again", category: "question" },
+    });
+    assert.equal(disabledFollowup.statusCode, 400);
+    assert.match(disabledFollowup.json().error, /categories are disabled/);
+
+    // Enabled config: unknown/non-string categories fail before task creation,
+    // and category models share the same built-in model whitelist exposed by
+    // /api/info and enforced on POST /api/tasks.
+    settings.categories = serverCategories();
+    const { app: enabled } = await createApp(settings);
+    try {
+      const unknown = await enabled.inject({
+        method: "POST",
+        url: "/api/tasks",
+        headers: adminAuth,
+        payload: { prompt: "hi", category: "ghost" },
+      });
+      assert.equal(unknown.statusCode, 400);
+      assert.match(unknown.json().error, /unknown category: ghost/);
+
+      const nonString = await enabled.inject({
+        method: "POST",
+        url: "/api/tasks",
+        headers: adminAuth,
+        payload: { prompt: "hi", category: 42 },
+      });
+      assert.equal(nonString.statusCode, 400);
+      assert.match(nonString.json().error, /category must be a string/);
+
+      const info = await enabled.inject({ method: "GET", url: "/api/info", headers: adminAuth });
+      assert.equal(info.statusCode, 200);
+      assert.deepEqual(info.json().models, [...MODEL_WHITELIST]);
+      for (const category of info.json().categories) {
+        assert.ok(MODEL_WHITELIST.includes(category.model), `${category.id} model is whitelisted`);
+        assert.ok(info.json().models.includes(category.model), `${category.id} model is in /api/info models`);
+      }
+      const listing = await enabled.inject({ method: "GET", url: "/api/categories", headers: adminAuth });
+      assert.equal(listing.statusCode, 200);
+      assert.equal(listing.json().enabled, true);
+      assert.deepEqual(
+        listing.json().categories.map((category: any) => category.model),
+        serverCategories().categories.map((category) => category.model),
+      );
+
+      const badModel = await enabled.inject({
+        method: "POST",
+        url: "/api/tasks",
+        headers: adminAuth,
+        payload: { prompt: "hi", category: "question", model: "openrouter/not-whitelisted/model" },
+      });
+      assert.equal(badModel.statusCode, 400);
+      assert.match(badModel.json().error, /model not allowed/);
+
+      const good = await enabled.inject({
+        method: "POST",
+        url: "/api/tasks",
+        headers: adminAuth,
+        payload: { prompt: "hi", category: "question", model: MODEL_WHITELIST[0] },
+      });
+      assert.equal(good.statusCode, 202);
+      await waitForTerminal(enabled, good.json().id);
+    } finally {
+      await enabled.close();
+    }
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("task-token branch ignores category_source, conversation_id and inherited_* fields", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  settings.categories = serverCategories();
+  const other = await (async () => {
+    const { app: tmpApp } = await createApp(settings);
+    try {
+      return await makeTask(tmpApp, "other conversation");
+    } finally {
+      await tmpApp.close();
+    }
+  })();
+  let calls = 0;
+  const classifier: ClassifierFn = async () => {
+    calls++;
+    return { category: "basic-agentic", confidence: 0.9, source: "classifier" };
+  };
+  const { app, tokens } = await createApp(settings, { classifier });
+  try {
+    const root = await (async () => {
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/tasks",
+        headers: adminAuth,
+        payload: { prompt: "root", category: "question" },
+      });
+      assert.equal(created.statusCode, 202);
+      return waitForTerminal(app, created.json().id);
+    })();
+    const token = tokens.issue(root);
+    const before = calls;
+    const spawned = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: bearer(token),
+      payload: {
+        prompt: "child",
+        category_source: "user",
+        conversation_id: other.id,
+        inherited_from: other.id,
+        inherited_tools: [{ id: "tl_evil", version: 1 }],
+        parent_id: other.id,
+        thread_id: other.id,
+      },
+    });
+    assert.equal(spawned.statusCode, 202);
+    const created = spawned.json();
+    const child = await waitForTerminal(app, created.id);
+    assert.equal(calls, before + 1, "the child ran classifier dispatch");
+    assert.equal(child.thread_id, root.id);
+    assert.equal(child.parent_id, root.id);
+    assert.equal(child.inherited_from, null);
+    assert.equal(child.inherited_tools, null);
+    assert.equal(child.category, "basic-agentic");
+    assert.equal(child.category_source, "classifier");
+
+    // Same for the admin followup branch: no explicit category stays null and
+    // reclassifies instead of being pre-marked inherited/user.
+    const followup = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${root.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "again", category_source: "user" },
+    });
+    assert.equal(followup.statusCode, 202);
+    const followTask = await waitForTerminal(app, followup.json().id);
+    assert.equal(calls, before + 2);
+    assert.equal(followTask.category_source, "classifier");
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server-level every-turn policy reclassifies turn 2+ on both followup paths", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  settings.categories = serverCategories();
+  const historyLengths: number[] = [];
+  const classifier: ClassifierFn = async (input) => {
+    historyLengths.push(input.history.length);
+    if (historyLengths.length === 1) return { category: "question", confidence: 0.9, source: "classifier" };
+    if (historyLengths.length === 2) return { category: "basic-agentic", confidence: 0.95, source: "classifier" };
+    return { category: "question", confidence: 0.95, source: "classifier" };
+  };
+  const { app, tokens } = await createApp(settings, { classifier });
+  try {
+    const firstCreated = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "What is this?" },
+    });
+    assert.equal(firstCreated.statusCode, 202);
+    const first = await waitForTerminal(app, firstCreated.json().id);
+    assert.equal(first.category, "question");
+    assert.equal(first.category_source, "classifier");
+    assert.equal(historyLengths.length, 1);
+
+    // Turn 2 via the task-token POST /api/tasks branch must reclassify.
+    const token = tokens.issue(first);
+    const secondCreated = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: bearer(token),
+      payload: { prompt: "Now take action" },
+    });
+    assert.equal(secondCreated.statusCode, 202);
+    const second = await waitForTerminal(app, secondCreated.json().id);
+    assert.equal(historyLengths.length, 2, "turn 2 called the classifier under every-turn");
+    assert.equal(second.category, "basic-agentic");
+    assert.equal(second.category_source, "classifier");
+
+    // Turn 3 via the admin /followup branch must reclassify again.
+    const thirdCreated = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${second.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "Explain the result" },
+    });
+    assert.equal(thirdCreated.statusCode, 202);
+    const third = await waitForTerminal(app, thirdCreated.json().id);
+    assert.equal(historyLengths.length, 3, "turn 3 called the classifier under every-turn");
+    assert.equal(third.category, "question");
+    assert.equal(third.category_source, "classifier");
+    assert.ok(historyLengths[2] >= 2, "turn 3 received prior-turn history");
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("category-model-driven vision gating applies to task creation and followup hints", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
+  const settings = settingsFor(dir);
+  settings.models = [...MODEL_WHITELIST];
+  settings.model = MODEL_WHITELIST[1]; // vision-capable default
+  settings.categories = serverCategories();
+  writeFileSync(settings.workerScript, "#!/bin/sh\ncat > request.json\nprintf 'ok\\n'\n");
+  const caps = mockedCapabilities([
+    { id: "deepseek/deepseek-flash-latest", modalities: ["text"] },
+    { id: "google/gemma-4-26b-a4b-it", modalities: ["text", "image"] },
+  ]);
+  await caps.refresh();
+  const { app } = await createApp(settings, { capabilities: caps });
+  const uploadPng = async (): Promise<string> => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/uploads?name=cat.png",
+      headers: { ...adminAuth, "content-type": "image/png" },
+      payload: PNG_BYTES,
+    });
+    assert.equal(response.statusCode, 201);
+    return response.json().id;
+  };
+  try {
+    // Explicit category whose model is text-only -> rejected using the
+    // category's model, not the vision-capable global default.
+    const upload1 = await uploadPng();
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "look", uploads: [upload1], category: "question" },
+    });
+    assert.equal(rejected.statusCode, 400);
+    assert.match(rejected.json().error, new RegExp(`model does not support image inputs: ${MODEL_WHITELIST[0]}`));
+
+    // No category: the default category/basic model is vision-capable.
+    const upload2 = await uploadPng();
+    const allowed = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "look", uploads: [upload2] },
+    });
+    assert.equal(allowed.statusCode, 202);
+    const allowedTask = await waitForTerminal(app, allowed.json().id);
+    assert.equal(allowedTask.status, "succeeded", allowedTask.error ?? "");
+    const request = JSON.parse(readFileSync(join(settings.stateDir, "workspaces", allowedTask.id, "request.json"), "utf8"));
+    assert.equal(request.model, MODEL_WHITELIST[1]);
+
+    // Followup with no body category uses the parent category only as an early
+    // vision hint, so a text-only parent rejects images before spawning.
+    const rootCreated = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "question root", category: "question" },
+    });
+    assert.equal(rootCreated.statusCode, 202);
+    const root = await waitForTerminal(app, rootCreated.json().id);
+    const upload3 = await uploadPng();
+    const followupRejected = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${root.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "look", uploads: [upload3] },
+    });
+    assert.equal(followupRejected.statusCode, 400);
+    assert.match(
+      followupRejected.json().error,
+      new RegExp(`model does not support image inputs: ${MODEL_WHITELIST[0]}`),
+    );
+
+    // An explicit vision-capable category on the followup overrides the hint.
+    const upload4 = await uploadPng();
+    const followupAllowed = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${root.id}/followup`,
+      headers: adminAuth,
+      payload: { prompt: "look", uploads: [upload4], category: "basic-agentic" },
+    });
+    assert.equal(followupAllowed.statusCode, 202);
+    const followupTask = await waitForTerminal(app, followupAllowed.json().id);
+    assert.equal(followupTask.status, "succeeded", followupTask.error ?? "");
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

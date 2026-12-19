@@ -321,6 +321,21 @@ class ToolScopingTest(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_schedule_task_category_passthrough(self):
+        async def scenario():
+            data = json.loads(
+                await server.schedule_task("p", at="+1h", category="research", ctx=ctx("tokA"))
+            )
+            self.assertEqual(data["category"], "research")
+            self.assertEqual(self.scheduler.get(data["id"]).category, "research")
+            omitted = json.loads(await server.schedule_task("q", at="+1h", ctx=ctx("tokA")))
+            self.assertIsNone(omitted["category"])
+            for bad in ("", "   "):
+                with self.assertRaises(ToolError):
+                    await server.schedule_task("bad", at="+1h", category=bad, ctx=ctx("tokA"))
+
+        asyncio.run(scenario())
+
 
 class RestScopingTest(unittest.TestCase):
     def setUp(self):
@@ -413,6 +428,25 @@ class RestScopingTest(unittest.TestCase):
             self.assertIsNone(response.json()["reply_to"])
         # An absent reply_to also stays None (legacy behavior).
         self.assertIsNone(self._create("p")["reply_to"])
+
+    def test_category_passthrough_and_validation(self):
+        response = self.client.post(
+            "/api/schedules",
+            json={"prompt": "p", "at": "+1h", "category": "research"},
+            headers=self.admin,
+        )
+        self.assertEqual(response.status_code, 201)
+        schedule = response.json()
+        self.assertEqual(schedule["category"], "research")
+        self.assertEqual(self.scheduler.get(schedule["id"]).category, "research")
+        self.assertIsNone(self._create("q")["category"])
+        for bad in ("", "   ", 0, False, 42, ["research"]):
+            rejected = self.client.post(
+                "/api/schedules",
+                json={"prompt": "p", "at": "+1h", "category": bad},
+                headers=self.admin,
+            )
+            self.assertEqual(rejected.status_code, 400)
 
 
 class AdminTokenBootstrapTest(unittest.TestCase):
