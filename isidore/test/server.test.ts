@@ -1560,6 +1560,8 @@ test("file attachments: staging, workspace copy, no vision gating, reuse, scopin
 
 // --- Wave 2: categories, reclassification, vision gating ---
 
+const VISION_MODEL = "openrouter/google/gemma-4-26b-a4b-it";
+
 function serverCategories(overrides: Partial<CategoriesConfig> = {}): CategoriesConfig {
   return {
     version: 1,
@@ -1584,7 +1586,7 @@ function serverCategories(overrides: Partial<CategoriesConfig> = {}): Categories
       {
         id: "basic-agentic",
         description: "Do one action.",
-        model: MODEL_WHITELIST[1],
+        model: VISION_MODEL,
         thinking_level: "medium",
         prompt_append: "Act.",
         tools: { allow: "*" },
@@ -1819,7 +1821,7 @@ test("category-model-driven vision gating applies to task creation and followup 
   const dir = mkdtempSync(join(tmpdir(), "isidore-server-"));
   const settings = settingsFor(dir);
   settings.models = [...MODEL_WHITELIST];
-  settings.model = MODEL_WHITELIST[1]; // vision-capable default
+  settings.model = VISION_MODEL; // vision-capable default
   settings.categories = serverCategories();
   writeFileSync(settings.workerScript, "#!/bin/sh\ncat > request.json\nprintf 'ok\\n'\n");
   const caps = mockedCapabilities([
@@ -1863,7 +1865,7 @@ test("category-model-driven vision gating applies to task creation and followup 
     const allowedTask = await waitForTerminal(app, allowed.json().id);
     assert.equal(allowedTask.status, "succeeded", allowedTask.error ?? "");
     const request = JSON.parse(readFileSync(join(settings.stateDir, "workspaces", allowedTask.id, "request.json"), "utf8"));
-    assert.equal(request.model, MODEL_WHITELIST[1]);
+    assert.equal(request.model, VISION_MODEL);
 
     // Followup with no body category uses the parent category only as an early
     // vision hint, so a text-only parent rejects images before spawning.

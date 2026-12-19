@@ -13,7 +13,7 @@
     {
       "id": "question",
       "description": "Factual questions, explanations, brainstorming, short research. No side effects expected.",
-      "model": "openrouter/deepseek/deepseek-flash-latest",
+      "model": "openrouter/google/gemma-4-26b-a4b-it",
       "thinking_level": "low",
       "prompt_append": "Answer directly and concisely. Do not create files, events or tools unless explicitly asked.",
       "tools": {
@@ -43,7 +43,7 @@
     {
       "id": "complex-coordination",
       "description": "Multi-step projects needing tool authoring, scheduled follow-ups, sub-task spawning, or coordination across several systems.",
-      "model": "openrouter/qwen/qwen4-max",
+      "model": "openrouter/google/gemini-4-hydrogen",
       "thinking_level": "high",
       "prompt_append": "Break the work into phases. Use the scheduler and task spawning for long-running work. Keep the user informed of progress.",
       "tools": {
