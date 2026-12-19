@@ -161,6 +161,7 @@ export async function classifyTurn(
   const fallbackCategory = currentCategory ?? categories.default_category;
   const fallback = (warning: string) =>
     fallbackResult(fallbackCategory, warning);
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
   try {
     if (typeof apiKey !== "string" || apiKey.trim() === "") {
@@ -182,6 +183,11 @@ export async function classifyTurn(
 
     const doFetch = fetchFn ?? fetch;
     const decisionModel = isDecisionModel(categories.classifier.model);
+    const controller = new AbortController();
+    timeoutTimer = setTimeout(
+      () => controller.abort(),
+      categories.classifier.timeout_ms,
+    );
     let response: Response;
     try {
       if (decisionModel) {
@@ -217,7 +223,7 @@ export async function classifyTurn(
               },
             },
           }),
-          signal: AbortSignal.timeout(categories.classifier.timeout_ms),
+          signal: controller.signal,
         });
       } else {
         response = await doFetch(OPENROUTER_CHAT_COMPLETIONS_URL, {
@@ -236,7 +242,7 @@ export async function classifyTurn(
             max_tokens: 80,
             response_format: { type: "json_object" },
           }),
-          signal: AbortSignal.timeout(categories.classifier.timeout_ms),
+          signal: controller.signal,
         });
       }
     } catch (error) {
@@ -333,5 +339,7 @@ export async function classifyTurn(
     return { category, confidence, source: "classifier" };
   } catch {
     return fallback("classifier failed unexpectedly");
+  } finally {
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
   }
 }
