@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { filterTools, findCategory, type CategoriesConfig, type CategorySource } from "./categories.ts";
+import { filterTools, findCategory, normalizeCategoriesProvider, type CategoriesConfig, type CategoriesProvider, type CategorySource } from "./categories.ts";
 import { buildHistoryExcerpt, classifyTurn, type HistoryTurn } from "./classifier.ts";
 import type { CollectionRegistry } from "./collections.ts";
 import type { CredentialStore, ToolCredentialValue, ToolCredentials } from "./credentials.ts";
@@ -97,8 +97,8 @@ export interface RunnerOptions {
    * budget. Defaults to 15s; injectable for tests.
    */
   interruptGraceMs?: number;
-  /** Parsed categories config; null/undefined disables category dispatch. */
-  categories?: CategoriesConfig | null;
+  /** Categories config (static) or live provider (web-UI editor); null/undefined disables category dispatch. */
+  categories?: CategoriesConfig | null | CategoriesProvider;
   /** Classifier implementation; defaults to classifier.ts classifyTurn. */
   classifier?: ClassifierFn;
   /** Model vision capability source; when set, image turns fail closed if unknown/unsupported. */
@@ -478,7 +478,7 @@ export class Runner {
   private readonly mcpProxyBaseUrl: string | null;
   private readonly approvals: ApprovalStore | null;
   private readonly interruptGraceMs: number;
-  private readonly categories: CategoriesConfig | null;
+  private readonly categories: CategoriesProvider;
   private readonly classifier: ClassifierFn;
   private readonly capabilities: ModelCapabilities | null;
   private readonly procs = new Map<string, ChildProcess>();
@@ -514,7 +514,7 @@ export class Runner {
     this.mcpProxyBaseUrl = options.mcpProxyBaseUrl ?? null;
     this.approvals = options.approvals ?? null;
     this.interruptGraceMs = options.interruptGraceMs ?? 15_000;
-    this.categories = options.categories ?? null;
+    this.categories = normalizeCategoriesProvider(options.categories);
     this.classifier = options.classifier ?? (classifyTurn as unknown as ClassifierFn);
     this.capabilities = options.capabilities ?? null;
     this.sweepToolCacheStaging();
@@ -748,7 +748,7 @@ export class Runner {
    * Persists task.category/category_source and appends fallback warnings.
    */
   private async dispatchCategory(task: Task): Promise<void> {
-    const config = this.categories;
+    const config = this.categories();
     if (!config) return;
     const valid = (id: string | null | undefined): id is string =>
       typeof id === "string" && findCategory(config, id) !== undefined;
@@ -1194,7 +1194,8 @@ export class Runner {
     // category drives filtering, model, thinking level and prompt append.
     await this.dispatchCategory(task);
     if (isDone(task)) return;
-    const categoryDef = this.categories ? findCategory(this.categories, task.category) : undefined;
+    const categories = this.categories();
+    const categoryDef = categories ? findCategory(categories, task.category) : undefined;
     const effectiveModel = task.model ?? categoryDef?.model ?? this.model;
     const uploads = Array.isArray(task.uploads) ? task.uploads : [];
     // Vision gating happens service-side, before any token is minted or worker
@@ -1214,7 +1215,7 @@ export class Runner {
     // Category tool filtering shrinks the resolved set BEFORE credential
     // resolution, MCP proxy rewriting and tool-cache staging, so filtered-out
     // tools never receive credentials or cache copies.
-    const resolved = filterTools(this.resolveTools(task), categoryDef);
+    const resolved = filterTools(this.resolveTools(task), categoryDef, this.collections ?? undefined);
     const credentialWarnings: string[] = [];
     const toolCredentials = this.resolveToolCredentials(resolved, credentialWarnings);
     this.rewriteMcpProxies(resolved, credentialWarnings);
