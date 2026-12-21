@@ -78,6 +78,9 @@ test("serves the UI, API and runs a task end to end", async () => {
     // The model field is a whitelist dropdown with a free-text fallback.
     assert.match(index.body, /id="model-select"/);
     assert.match(index.body, /id="model-input"/);
+    // Auto is the default model choice; an override is only sent when selected.
+    assert.match(index.body, /<option value="" selected>Auto \(category\/default\)<\/option>/);
+    assert.match(index.body, /if \(model\) payload\.model = model;/);
     // The index links to the tool registry page (token propagated client-side).
     assert.match(index.body, /id="tools-link" href="\/tools"/);
     // Artifacts published with send_file are surfaced in the task list.
@@ -107,6 +110,8 @@ test("serves the UI, API and runs a task end to end", async () => {
     assert.equal(taskPage.statusCode, 200);
     assert.match(taskPage.body, /id="ask"/);
     assert.match(taskPage.body, /id="model-select"/);
+    assert.match(taskPage.body, /<option value="" selected>Auto \/ inherit<\/option>/);
+    assert.match(taskPage.body, /if \(model\) payload\.model = model;/);
     // The task page renders the download links for published artifacts.
     assert.match(taskPage.body, /artifactList/);
     // The task page renders uploaded image thumbnails and attach controls.
@@ -792,6 +797,16 @@ test("model whitelist is exposed and enforced on tasks and follow-ups", async ()
       payload: { prompt: "hi", model: "model-c" },
     });
     assert.equal(rejected.statusCode, 400);
+
+    const automatic = await app.inject({
+      method: "POST",
+      url: "/api/tasks",
+      headers: adminAuth,
+      payload: { prompt: "hi" },
+    });
+    assert.equal(automatic.statusCode, 202);
+    const automaticTask = await waitForTerminal(app, automatic.json().id);
+    assert.equal(automaticTask.model, null, "omitted model must not be pinned to the server default");
 
     const accepted = await app.inject({
       method: "POST",
