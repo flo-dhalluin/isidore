@@ -137,6 +137,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":
 if (TOKEN) { $("tools-link").href = "/tools"; }
 let scheduler = false;
 let modelPicker = null;
+let modelsInfo = null;
 let visionModels = new Set();
 let infoLoaded = false;
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
@@ -147,9 +148,19 @@ const ALLOWED_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/we
 let pendingImages = [];
 let pendingFiles = [];
 
+function configuredModel() {
+  const explicit = chosenModel();
+  if (explicit) return explicit;
+  const info = modelsInfo;
+  const categories = info && Array.isArray(info.categories) ? info.categories : [];
+  const categoryId = $("category-select").value || (info && info.default_category) || null;
+  const category = categories.find((item) => item.id === categoryId);
+  return (category && category.model) || (info && info.default_model) || null;
+}
+
 function canAttachImages() {
   if (!infoLoaded) return false;
-  const m = chosenModel();
+  const m = configuredModel();
   if (!m) return false;
   return visionModels.has(m);
 }
@@ -332,24 +343,26 @@ function setupOptionalExtensions(info) {
 
 function setupModelPicker(info) {
   infoLoaded = true;
+  modelsInfo = info;
   visionModels = new Set(Array.isArray(info.vision_models) ? info.vision_models : []);
   const models = Array.isArray(info.models) ? info.models : [];
   if (models.length) {
     const select = $("model-select");
-    select.innerHTML = models.map((model) =>
-      `<option value="${esc(model)}"${model === info.default_model ? " selected" : ""}>${esc(model)}</option>`).join("");
+    select.innerHTML = `<option value="" selected>Auto (category/default)</option>` + models.map((model) =>
+      `<option value="${esc(model)}">${esc(model)}</option>`).join("");
     select.hidden = false;
     $("model-input").hidden = true;
     modelPicker = select;
     select.onchange = () => { setUploadError(""); updateAttachState(); };
   } else {
-    $("model-input").oninput = () => updateAttachState();
+    $("model-input").oninput = () => { setUploadError(""); updateAttachState(); };
   }
   updateAttachState();
 }
 
 function chosenModel() {
-  return modelPicker ? (modelPicker.value || null) : ($("model-input").value || null);
+  const value = modelPicker ? modelPicker.value : $("model-input").value;
+  return value ? value : null;
 }
 
 function setupCategoryPicker(info) {
@@ -363,6 +376,7 @@ function setupCategoryPicker(info) {
   const defaultCategory = info.default_category ? ` (default: ${info.default_category})` : "";
   select.innerHTML = `<option value="">Auto${esc(defaultCategory)}</option>` + categories.map((category) =>
     `<option value="${esc(category.id)}" title="${esc(category.description || "")}">${esc(category.id)}</option>`).join("");
+  select.onchange = () => updateAttachState();
   select.hidden = false;
 }
 
@@ -616,7 +630,9 @@ $("run").onsubmit = async (ev) => {
   try {
     const uploads = pendingImages.length ? await uploadPendingImages() : [];
     const files = pendingFiles.length ? await uploadPendingFiles() : [];
-    const payload = {prompt: $("prompt").value, model: chosenModel()};
+    const payload = {prompt: $("prompt").value};
+    const model = chosenModel();
+    if (model) payload.model = model;
     const category = $("category-select").value;
     if (category) payload.category = category;
     if (uploads.length) payload.uploads = uploads;

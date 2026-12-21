@@ -170,7 +170,9 @@ let lastSig = null;
 let lastTurns = 0;
 let modelPicker = null;
 let modelInfoLoaded = false;
-let modelReady = false;
+let modelInfo = null;
+let conversationModel = null;
+let conversationCategory = null;
 let visionModels = new Set();
 let conversationHasImages = false;
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
@@ -181,9 +183,20 @@ const ALLOWED_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/we
 let pendingImages = [];
 let pendingFiles = [];
 
+function configuredModel() {
+  const explicit = chosenModel();
+  if (explicit) return explicit;
+  if (conversationModel) return conversationModel;
+  const info = modelInfo;
+  const categories = info && Array.isArray(info.categories) ? info.categories : [];
+  const categoryId = $("category-select").value || conversationCategory || (info && info.default_category) || null;
+  const category = categories.find((item) => item.id === categoryId);
+  return (category && category.model) || (info && info.default_model) || null;
+}
+
 function canAttachImages() {
   if (!modelInfoLoaded) return false;
-  const m = chosenModel();
+  const m = configuredModel();
   if (!m) return false;
   return visionModels.has(m);
 }
@@ -353,17 +366,17 @@ async function uploadPendingFiles() {
 /** Use the server's model whitelist as a dropdown; keep free text when unset. */
 function setupModelPicker(info) {
   modelInfoLoaded = true;
+  modelInfo = info;
   visionModels = new Set(Array.isArray(info.vision_models) ? info.vision_models : []);
   const models = Array.isArray(info.models) ? info.models : [];
   if (!models.length) {
-    modelReady = true;
-    $("model-input").oninput = () => updateAttachState();
+    $("model-input").oninput = () => { setUploadError(""); updateAttachState(); };
     updateAttachState();
     return;
   }
   const select = $("model-select");
-  select.innerHTML = models.map((model) =>
-    `<option value="${esc(model)}"${model === info.default_model ? " selected" : ""}>${esc(model)}</option>`).join("");
+  select.innerHTML = `<option value="" selected>Auto / inherit</option>` + models.map((model) =>
+    `<option value="${esc(model)}">${esc(model)}</option>`).join("");
   select.hidden = false;
   $("model-input").hidden = true;
   modelPicker = select;
@@ -372,7 +385,8 @@ function setupModelPicker(info) {
 }
 
 function chosenModel() {
-  return modelPicker ? (modelPicker.value || null) : ($("model-input").value || null);
+  const value = modelPicker ? modelPicker.value : $("model-input").value;
+  return value ? value : null;
 }
 
 function setupCategoryPicker(info) {
@@ -386,6 +400,7 @@ function setupCategoryPicker(info) {
   const defaultCategory = info.default_category ? ` (default: ${info.default_category})` : "";
   select.innerHTML = `<option value="">Auto / inherit${esc(defaultCategory)}</option>` + categories.map((category) =>
     `<option value="${esc(category.id)}" title="${esc(category.description || "")}">${esc(category.id)}</option>`).join("");
+  select.onchange = () => { setUploadError(""); updateAttachState(); };
   select.hidden = false;
 }
 
@@ -427,16 +442,6 @@ async function refreshExtensions() {
   } catch (e) {
     $("ext-options").hidden = true;
   }
-}
-
-/** Preselect the conversation's model once, so a follow-up keeps it. */
-function selectConversationModel(model) {
-  if (modelReady) return;
-  if (modelPicker && model && [...modelPicker.options].some((option) => option.value === model)) {
-    modelPicker.value = model;
-  }
-  modelReady = true;
-  updateAttachState();
 }
 
 const busy = (status) => status === "queued" || status === "running";
@@ -584,10 +589,9 @@ function render(data) {
   $("root").textContent = data.id;
   conversationHasImages = data.turns.some((t) => Array.isArray(t.uploads) && t.uploads.some((u) => u.kind !== "file"));
   const last = data.turns[data.turns.length - 1];
-  if (modelInfoLoaded) {
-    selectConversationModel(last ? last.model : null);
-    updateAttachState();
-  }
+  conversationModel = last && last.model ? last.model : null;
+  conversationCategory = last && last.category ? last.category : null;
+  if (modelInfoLoaded) updateAttachState();
   $("status").innerHTML = last ? spinner(last.status) + esc(last.status) : "";
   $("status").className = "status " + (last ? last.status : "");
   const running = data.running;
@@ -669,7 +673,9 @@ $("ask").onsubmit = async (ev) => {
   try {
     const uploads = pendingImages.length ? await uploadPendingImages() : [];
     const files = pendingFiles.length ? await uploadPendingFiles() : [];
-    const payload = {prompt: text, model: chosenModel()};
+    const payload = {prompt: text};
+    const model = chosenModel();
+    if (model) payload.model = model;
     const category = $("category-select").value;
     if (category) payload.category = category;
     if (uploads.length) payload.uploads = uploads;
