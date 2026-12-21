@@ -140,7 +140,9 @@ export type AuditKind =
   | "binding_incomplete_drop"
   | "credential_leaked_to_workspace"
   | "approval_created"
-  | "approval_resolved";
+  | "approval_resolved"
+  | "categories_update"
+  | "categories_reset";
 
 export interface AuditEntry {
   at: string;

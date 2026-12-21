@@ -7,7 +7,7 @@ import {
   type ApprovalRequest,
   type ApprovalStore,
 } from "./approvals.ts";
-import { findCategory, type CategoriesConfig, type CategoryDef, type CategorySource } from "./categories.ts";
+import { findCategory, normalizeCategoriesProvider, type CategoriesConfig, type CategoriesProvider, type CategoryDef, type CategorySource } from "./categories.ts";
 import type { Runner } from "./runner.ts";
 
 import { readTemplateAsset } from "./templates.ts";
@@ -209,8 +209,8 @@ export interface TelegramOptions {
   capabilities?: ModelCapabilities;
   /** Default model id used when a task has no explicit model. */
   defaultModel?: string | null;
-  /** Parsed categories config; null/unset disables categories and /category. */
-  categories?: CategoriesConfig | null;
+  /** Categories config (static) or live provider (web-UI editor); null/unset disables categories and /category. */
+  categories?: CategoriesConfig | null | CategoriesProvider;
   /** Debounce window in ms for grouping media_group_id albums. */
   albumDebounceMs?: number;
 }
@@ -272,7 +272,7 @@ export class TelegramBot {
   private readonly uploadsRoot: string | null;
   private readonly capabilities: ModelCapabilities | null;
   private readonly defaultModel: string | null;
-  private readonly categories: CategoriesConfig | null;
+  private readonly categories: CategoriesProvider;
   private readonly albumDebounceMs: number;
   private readonly apiBase: string;
   private readonly pollTimeout: number;
@@ -303,10 +303,13 @@ export class TelegramBot {
     this.uploadsRoot = options.uploadsRoot ?? null;
     this.capabilities = options.capabilities ?? null;
     this.defaultModel = options.defaultModel ?? null;
-    // Fall back to the runner's categories config so an app that wires
+    // Fall back to the runner's categories provider so an app that wires
     // settings.categories only into the runner still gets Telegram categories.
-    const runnerCategories = (runner as unknown as { categories?: CategoriesConfig | null }).categories ?? null;
-    this.categories = options.categories !== undefined ? options.categories : runnerCategories;
+    const runnerCategories =
+      (runner as unknown as { categories?: CategoriesConfig | null | CategoriesProvider }).categories ?? null;
+    this.categories = normalizeCategoriesProvider(
+      options.categories !== undefined ? options.categories : runnerCategories,
+    );
     this.albumDebounceMs = options.albumDebounceMs ?? 400;
     this.apiBase = (options.apiBase ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.pollTimeout = options.pollTimeout ?? 30;
@@ -834,8 +837,9 @@ export class TelegramBot {
   }
 
   private categoryDef(id: string | null | undefined): CategoryDef | undefined {
-    if (!this.categories || !id) return undefined;
-    return findCategory(this.categories, id);
+    const config = this.categories();
+    if (!config || !id) return undefined;
+    return findCategory(config, id);
   }
 
   /** category/category_source overrides for a chat's next task (null = auto). */
@@ -848,7 +852,7 @@ export class TelegramBot {
 
   /** /category [id|auto|clear|off]: show or set this chat's sticky category. */
   private async category(chatId: string, rest: string): Promise<void> {
-    const config = this.categories;
+    const config = this.categories();
     if (!config) {
       await this.send(chatId, "Categories are not enabled. Allowed category IDs: (none).");
       return;
@@ -1278,7 +1282,7 @@ export class TelegramBot {
       "isidore - spawn isolated Pi tasks",
       "",
       "/new [prompt]   start a new conversation",
-      ...(this.categories ? ["/category [id|auto]   show or choose the task category for this chat"] : []),
+      ...(this.categories() ? ["/category [id|auto]   show or choose the task category for this chat"] : []),
       "messages continue the current conversation (reply to a task message to switch threads)",
       "/list           recent tasks",
       "/status <id>    task details and output",

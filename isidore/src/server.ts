@@ -3,9 +3,11 @@ import { createReadStream, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { artifactPath, contentDisposition, removeConversationArtifacts } from "./artifacts.ts";
 import { deny, resolveAuth } from "./auth.ts";
-import { artifactsDir, generateAdminToken, tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, writeAdminToken, type Settings } from "./config.ts";
+import { artifactsDir, categoriesOverridePath, generateAdminToken, tasksDir, toolCacheDir, toolsDir, uploadsDir, workspacesDir, writeAdminToken, type Settings } from "./config.ts";
 import { ApprovalStore } from "./approvals.ts";
 import { findCategory, type CategoriesConfig, type CategoryDef, type CategorySource } from "./categories.ts";
+import { CategoriesStore } from "./categories-store.ts";
+import { registerCategoriesApi } from "./categories-api.ts";
 import { registerApprovalsApi } from "./approvals-api.ts";
 import { registerApprovalsMcp } from "./approvals-mcp.ts";
 import { CollectionRegistry } from "./collections.ts";
@@ -147,6 +149,14 @@ export async function createApp(
   // Tool collections: one human approval + one credential binding per group
   // of related tools. Service-only 0600 records under <stateDir>/collections.
   const collections = new CollectionRegistry(join(settings.stateDir, "collections"));
+  // Task-category profile editor: the bundled/env config is the reset target;
+  // a web-UI override at <stateDir>/categories.json wins when present. All
+  // consumers read through the live provider, so edits apply without restart.
+  const categoriesStore = new CategoriesStore({
+    file: categoriesOverridePath(settings),
+    initial: settings.categories ?? null,
+  });
+  const currentCategories = (): CategoriesConfig | null => categoriesStore.get();
   // Out-of-band approval store (Phase 2): pending decisions live in memory +
   // <stateDir>/approvals.json (0600); every transition lands in the shared
   // append-only audit.jsonl through the credential store's sink.
@@ -159,11 +169,14 @@ export async function createApp(
   if (!options.capabilities) {
     void capabilities.refresh();
   }
-  const categoriesConfig = settings.categories ?? null;
-  const categoriesSummary = categoriesConfig ? categoriesConfig.categories.map(categorySummary) : [];
+  const categoriesSummary = (): CategorySummary[] => {
+    const config = currentCategories();
+    return config ? config.categories.map(categorySummary) : [];
+  };
   const categoryDef = (id: string | null | undefined): CategoryDef | undefined => {
-    if (!categoriesConfig || !id) return undefined;
-    return findCategory(categoriesConfig, id);
+    const config = currentCategories();
+    if (!config || !id) return undefined;
+    return findCategory(config, id);
   };
   const conversationCategory = (root: string): string | null => {
     const turns = store.thread(root);
@@ -194,8 +207,8 @@ export async function createApp(
     uploadsRoot,
     credentials,
     collections,
-    // Category definitions (null when disabled) and dynamic vision capabilities.
-    categories: settings.categories ?? null,
+    // Category definitions (live provider; null when disabled) and dynamic vision capabilities.
+    categories: () => categoriesStore.get(),
     capabilities,
     // Loopback base for the MCP credential proxy (Phase 1b) and the worker's
     // declarative approval gate: bound MCP tools' urls are rewritten to this
@@ -217,6 +230,7 @@ export async function createApp(
       uploadsRoot,
       capabilities,
       defaultModel: settings.model,
+      categories: () => categoriesStore.get(),
     });
     void bot.run();
   }
@@ -272,6 +286,17 @@ export async function createApp(
   // binding operation at any scope.
   registerCredentialsApi(app, { credentials, registry, tokens, adminToken, collections });
 
+  // Task-category profile editor (admin-only): full-config read/save/reset
+  // plus the selectable tool options (builtins, dynamic tools, collections).
+  registerCategoriesApi(app, {
+    store: categoriesStore,
+    registry,
+    collections,
+    tokens,
+    adminToken,
+    credentials,
+  });
+
   // Out-of-band user approval (Phase 2): task-scoped create + long-poll wait,
   // ADMIN-ONLY approve/deny. The builtin `approvals` MCP is the programmatic
   // path; the declarative `requires_approval` gate in the worker registry
@@ -325,6 +350,12 @@ export async function createApp(
     return reply.type("text/html").send(renderTemplate("tools.html"));
   });
 
+  app.get("/categories", async (request, reply) => {
+    const auth = resolveAuth(request, adminToken, tokens);
+    if (auth?.kind !== "admin") return reply.code(401).type("text/plain").send("unauthorised");
+    return reply.type("text/html").send(renderTemplate("categories.html"));
+  });
+
   // Telegram webhook: authenticated by the secret token Telegram echoes back,
   // not by ISIDORE_TOKEN, so a reverse proxy can expose just this path.
   app.post("/telegram/webhook", async (request, reply) => {
@@ -357,19 +388,20 @@ export async function createApp(
       telegram: Boolean(settings.telegramToken),
       telegram_mode: bot?.mode ?? null,
       optional_extensions: OPTIONAL_EXTENSIONS,
-      categories: categoriesSummary,
-      categories_enabled: Boolean(categoriesConfig),
-      default_category: categoriesConfig?.default_category ?? null,
+      categories: categoriesSummary(),
+      categories_enabled: currentCategories() !== null,
+      default_category: currentCategories()?.default_category ?? null,
     };
   });
 
   app.get("/api/categories", async (request, reply) => {
     const auth = resolveAuth(request, adminToken, tokens);
     if (!auth) return deny(reply);
+    const config = currentCategories();
     return {
-      enabled: Boolean(categoriesConfig),
-      default_category: categoriesConfig?.default_category ?? null,
-      categories: categoriesSummary,
+      enabled: config !== null,
+      default_category: config?.default_category ?? null,
+      categories: categoriesSummary(),
     };
   });
 
@@ -485,7 +517,7 @@ export async function createApp(
       if (error instanceof UploadError) return reply.code(error.status).send({ error: error.message });
       throw error;
     }
-    const parsedCategory = validateRequestedCategory(categoriesConfig, body.category);
+    const parsedCategory = validateRequestedCategory(currentCategories(), body.category);
     if (!parsedCategory.ok) return reply.code(400).send({ error: parsedCategory.error });
     const requestedCategory = parsedCategory.value;
     if (auth.kind === "task") {
@@ -827,7 +859,7 @@ export async function createApp(
       if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
       requestedExtensions = parsed.value;
     }
-    const parsedCategory = validateRequestedCategory(categoriesConfig, body.category);
+    const parsedCategory = validateRequestedCategory(currentCategories(), body.category);
     if (!parsedCategory.ok) return reply.code(400).send({ error: parsedCategory.error });
     const root = rootId(parent);
     // Same-thread followup: no explicit category stays null so the runner's
@@ -940,7 +972,7 @@ export async function createApp(
     if (model && !modelAllowed(model)) {
       return reply.code(400).send({ error: `model not allowed: ${model}` });
     }
-    const parsedCategory = validateRequestedCategory(categoriesConfig, body.category);
+    const parsedCategory = validateRequestedCategory(currentCategories(), body.category);
     if (!parsedCategory.ok) return reply.code(400).send({ error: parsedCategory.error });
     const conversationId = auth.kind === "task" ? auth.scope.rootId : null;
     // A task-created schedule reports its results back to the task's origin

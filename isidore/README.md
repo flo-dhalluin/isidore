@@ -122,6 +122,41 @@ are accepted:
 
 The compose port is loopback-only; use a reverse proxy for remote access.
 
+## Task categories
+
+Tasks are routed to a **category** (profile) that bundles a default model, a
+thinking level, a prompt addendum and a tool filter. The bundled config lives
+in `config/categories.json` (override the path with `ISIDORE_CATEGORIES_FILE`);
+a small decision model classifies each turn from the category descriptions,
+with an explicit user selection always winning.
+
+The web UI ships a **profile editor** at `/categories` (admin-only, linked
+from the task list and the tool registry):
+
+- edit each category's description, **default model** (built-in whitelist),
+  thinking level and **prompt addendum** (appended to the system prompt);
+- edit the **tool set**: `all tools (*)` or an allow-list, plus a deny list.
+  Selectable entries include the builtins, the dynamic tools authored through
+  the tool-authoring MCP, and whole **collections** as `collection:<name>`
+  group selectors that expand to the collection's live membership at spawn.
+  Filters only shrink the resolved tool set; `approvals` is always kept;
+- create, duplicate and delete categories, and pick the `default_category`.
+
+Saves are validated with the same parser used at load time (unknown models,
+malformed ids/selectors, a missing default category, ... are refused with a
+400) and persisted as a service-side override at
+`<stateDir>/categories.json` (0600, atomic write). The override wins over the
+bundled config at startup; **reset to bundled** drops it. Edits apply live —
+the next spawned turn uses the new profile, no restart needed — and every
+save/reset lands in the audit log. A content revision (`expected_revision`)
+guards concurrent editors with 409.
+
+REST API (admin-only): `GET /api/categories/config` (full config + model
+whitelists + selectable tool options), `PUT /api/categories/config`
+(`{config, expected_revision?}`, full replacement), `POST
+/api/categories/config/reset`. The read-only `GET /api/categories` summary is
+unchanged and available to task tokens.
+
 ## Tool registry
 
 Each spawn is composed from a service-owned registry (`src/tools.ts`):
@@ -543,6 +578,7 @@ their results go back to the chat.
 | `ISIDORE_SCHEDULER_TOKEN` | none | bearer token for the scheduler; when unset, read per-request from `ISIDORE_SCHEDULER_TOKEN_FILE` |
 | `ISIDORE_SCHEDULER_TOKEN_FILE` | `/state/scheduler-shared/scheduler-token` | file holding the scheduler admin token (compose: `scheduler-auth` volume; the scheduler generates it at startup when `SCHEDULER_TOKEN` is unset) |
 | `ISIDORE_TOOLS_URL` | `http://127.0.0.1:<port>/mcp/tools` | override the builtin tools authoring MCP URL |
+| `ISIDORE_CATEGORIES_FILE` | `config/categories.json` | task-category config path; must exist and validate when set. The web-UI editor's override (`<stateDir>/categories.json`) wins when present |
 | `ISIDORE_FILES_URL` | `http://127.0.0.1:<port>/mcp/files` | override the builtin files MCP URL |
 | `ISIDORE_CREDENTIALS_KEY` (`_FILE`) | none | optional at-rest encryption key for secret credentials; `_FILE` reads it from a path |
 | `ISIDORE_CREDENTIAL_WORKSPACE_SCAN` | `warn` | post-run scan of a credential-bound tool's workspace for leaked secret values: `warn` or `off` |

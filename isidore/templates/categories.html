@@ -1,0 +1,475 @@
+{% extends "base.html" %}
+{% block title %}isidore · categories{% endblock %}
+{% block style %}
+  body { margin: 0; padding: 2rem 1rem 4rem; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .wrap { max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 1.1rem; letter-spacing: .18em; text-transform: uppercase; margin: 0 0 .25rem; }
+  h2 { font-size: .85rem; letter-spacing: .12em; text-transform: uppercase; margin: 0 0 .5rem; }
+  h3 { font-size: .78rem; letter-spacing: .1em; text-transform: uppercase; margin: .8rem 0 .3rem; color: var(--muted); }
+  .sub { color: var(--muted); margin: 0 0 1.5rem; font-size: .85rem; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  select, input, textarea { background: transparent; color: inherit; border: 1px solid var(--line);
+                  padding: .4rem .5rem; font: inherit; }
+  textarea { width: 100%; resize: vertical; }
+  button { background: var(--accent); color: #fff; border: 0; padding: .45rem .8rem; font: inherit;
+           cursor: pointer; flex: 0 0 auto; }
+  button.ghost { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  button.danger { background: transparent; color: #c53030; border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .panel { border: 1px solid var(--line); padding: .8rem .9rem; margin-bottom: 1.5rem; }
+  .cats { display: grid; gap: .8rem; }
+  details.cat { border: 1px solid var(--line); padding: .6rem .8rem; }
+  details.cat[open] { border-left: 3px solid var(--accent); }
+  details.cat > summary { cursor: pointer; list-style: none; display: flex; gap: .6rem;
+                          align-items: baseline; flex-wrap: wrap; }
+  details.cat > summary::-webkit-details-marker { display: none; }
+  details.cat > summary::before { content: "▸"; color: var(--muted); }
+  details.cat[open] > summary::before { content: "▾"; }
+  .name { font-weight: 600; }
+  .badge { color: var(--muted); font-size: .75rem; border: 1px solid var(--line); border-radius: 999px;
+           padding: .05rem .45rem; }
+  .badge.default { color: var(--accent); border-color: var(--accent); }
+  .badge.dirty { color: #b7791f; border-color: #b7791f; }
+  .desc { margin: .35rem 0 0; white-space: pre-wrap; word-break: break-word; color: var(--muted); font-size: .85rem; }
+  .meta { color: var(--muted); font-size: .8rem; margin: .35rem 0 0; }
+  .hint { color: var(--muted); font-size: .8rem; margin: .4rem 0 0; }
+  .err { color: #c53030; }
+  .ok { color: #2f855a; }
+  .empty { color: var(--muted); }
+  .actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .6rem; align-items: center; }
+  .field { margin-top: .7rem; }
+  .field > label { display: block; font-size: .78rem; text-transform: uppercase; letter-spacing: .08em;
+                   color: var(--muted); margin-bottom: .25rem; }
+  .row { display: flex; gap: .6rem; flex-wrap: wrap; }
+  .row .field { flex: 1 1 12rem; margin-top: 0; }
+  .row .field input, .row .field select { width: 100%; }
+  .toolgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .3rem .8rem;
+              margin-top: .3rem; }
+  .toolgrid label { display: flex; gap: .45rem; align-items: baseline; font-size: .85rem; cursor: pointer; }
+  .toolgrid label .badge { flex: 0 0 auto; }
+  .toolgrid .tname { word-break: break-all; }
+  .toolgrid input { flex: 0 0 auto; }
+  .radios { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: .3rem; }
+  .radios label { display: flex; gap: .4rem; align-items: center; cursor: pointer; font-size: .85rem; }
+  .savebar { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line);
+             padding: .6rem 0; margin-top: 1.2rem; display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .8rem; font-size: .82rem; }
+  .kv .k { color: var(--muted); }
+{% endblock %}
+{% block body %}
+<div class="wrap">
+  <h1><img class="logo" src="/loutre-tete.svg" alt="">isidore &middot; categories</h1>
+  <p class="sub"><a href="/">&larr; tasks</a> &middot; <a href="/tools">tool registry</a> &middot;
+     task category profiles &middot; <span id="count">0</span> categories</p>
+
+  <section class="panel" id="settings" hidden>
+    <h2>dispatch settings</h2>
+    <div class="row">
+      <div class="field">
+        <label for="default-category">default category</label>
+        <select id="default-category"></select>
+      </div>
+    </div>
+    <h3>classifier (read-only)</h3>
+    <div class="kv" id="classifier-info"></div>
+    <p class="meta" id="file-info"></p>
+    <p class="hint">The classifier routes each turn to a category using the descriptions below. Its settings are
+       part of the config file; this editor changes categories, the default and their profiles.</p>
+  </section>
+
+  <section class="panel" id="disabled" hidden>
+    <h2>categories are disabled</h2>
+    <p class="hint">No categories config is loaded. Create one to enable category dispatch: tasks will be
+       classified into the categories you define (model, prompt addendum and tool set per category).</p>
+    <div class="actions"><button id="enable">create configuration</button></div>
+  </section>
+
+  <div class="actions" id="list-actions" hidden>
+    <button class="ghost" id="add-cat">+ new category</button>
+    <button class="ghost" id="reset" title="drop the web-UI override and revert to the bundled config">reset to bundled</button>
+  </div>
+
+  <div class="cats" id="cats"><p class="empty">Loading…</p></div>
+
+  <div class="savebar" id="savebar" hidden>
+    <button id="save">save changes</button>
+    <button class="ghost" id="reload">discard &amp; reload</button>
+    <span class="meta" id="status"></span>
+  </div>
+</div>
+
+<script>
+{% include "_auth.js" %}
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+async function api(path, opts) {
+  const headers = {"Content-Type": "application/json"};
+  if (TOKEN) headers["Authorization"] = "Bearer " + TOKEN;
+  const res = await fetch(path, Object.assign({headers}, opts));
+  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  return res.status === 204 ? null : res.json();
+}
+
+let meta = null;    // last server payload: models, tool_options, revision, ...
+let draft = null;   // working copy of the config being edited
+let dirty = false;
+const openCats = new Set();   // ids of expanded cards, kept across re-renders
+
+function setStatus(text, cls) {
+  $("status").innerHTML = cls ? `<span class="${cls}">${esc(text)}</span>` : esc(text);
+}
+
+function markDirty() {
+  dirty = true;
+  setStatus("unsaved changes");
+  renderBadges();
+}
+
+/** Deep-copy the server config into the draft and render everything. */
+function applyPayload(payload) {
+  meta = payload;
+  draft = payload.config ? JSON.parse(JSON.stringify(payload.config)) : null;
+  dirty = false;
+  render();
+}
+
+async function load() {
+  try {
+    applyPayload(await api("/api/categories/config"));
+    setStatus("");
+  } catch (e) {
+    $("cats").innerHTML = `<p class="err">${esc(e.message)}</p>`;
+  }
+}
+
+async function save() {
+  if (!draft) return;
+  $("save").disabled = true;
+  try {
+    const payload = await api("/api/categories/config", {
+      method: "PUT",
+      body: JSON.stringify({config: draft, expected_revision: meta.revision}),
+    });
+    applyPayload(payload);
+    setStatus("saved — applies to the next spawned turn", "ok");
+  } catch (e) {
+    let message = e.message;
+    try { message = JSON.parse(e.message).error || message; } catch {}
+    setStatus(message, "err");
+  } finally {
+    $("save").disabled = false;
+  }
+}
+
+async function reset() {
+  if (!confirm("Drop the web-UI override and revert to the bundled categories config?")) return;
+  try {
+    applyPayload(await api("/api/categories/config/reset", {method: "POST"}));
+    setStatus("reverted to the bundled config", "ok");
+  } catch (e) {
+    setStatus(e.message, "err");
+  }
+}
+
+function uniqueId(base) {
+  const ids = new Set((draft?.categories ?? []).map((c) => c.id));
+  if (!ids.has(base)) return base;
+  let n = 2;
+  while (ids.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+}
+
+function addCategory() {
+  if (!draft) return;
+  const id = uniqueId("new-category");
+  draft.categories.push({
+    id,
+    description: "Describe when this category applies (the classifier reads this).",
+    model: meta.models[0],
+    thinking_level: "medium",
+    prompt_append: "",
+    tools: {allow: "*"},
+  });
+  openCats.add(id);
+  markDirty();
+  render();
+}
+
+function duplicateCategory(id) {
+  const source = draft.categories.find((c) => c.id === id);
+  if (!source) return;
+  const copy = JSON.parse(JSON.stringify(source));
+  copy.id = uniqueId(`${id}-copy`);
+  draft.categories.push(copy);
+  openCats.add(copy.id);
+  markDirty();
+  render();
+}
+
+function deleteCategory(id) {
+  if (draft.default_category === id) {
+    setStatus(`cannot delete "${id}": it is the default category — pick another default first`, "err");
+    return;
+  }
+  if (!confirm(`Delete category "${id}"? The deletion is persisted when you save.`)) return;
+  draft.categories = draft.categories.filter((c) => c.id !== id);
+  openCats.delete(id);
+  markDirty();
+  render();
+}
+
+/** Enable categories from scratch when no config is loaded. */
+function enableCategories() {
+  draft = {
+    version: 1,
+    default_category: "general",
+    classifier: {model: meta.decision_models[0]},
+    categories: [{
+      id: "general",
+      description: "General tasks.",
+      model: meta.models[0],
+      thinking_level: "medium",
+      prompt_append: "",
+      tools: {allow: "*"},
+    }],
+  };
+  openCats.add("general");
+  markDirty();
+  render();
+  setStatus("new configuration — review and save to enable categories");
+}
+
+function toolsSummary(cat) {
+  const tools = cat.tools || {allow: "*"};
+  const deny = Array.isArray(tools.deny) && tools.deny.length ? ` · deny ${tools.deny.length}` : "";
+  if (tools.allow === "*") return `all tools${deny}`;
+  return `${tools.allow.length} allowed${deny}`;
+}
+
+/** One checkbox row in the tool-set editor. */
+function toolOptionRow(option, checked) {
+  const badges = [];
+  if (option.source === "collection") badges.push(`collection${option.members ? ` · ${option.members.length}` : ""}`);
+  else if (option.source === "builtin") badges.push("builtin");
+  else if (option.source === "optional-extension") badges.push("opt-in extension");
+  else badges.push(option.source);
+  if (option.status && option.status !== "active") badges.push(option.status);
+  const title = option.description + (option.members && option.members.length ? `\nmembers: ${option.members.join(", ")}` : "");
+  return `<label title="${esc(title)}">
+    <input type="checkbox" data-tool-selector="${esc(option.selector)}" ${checked ? "checked" : ""}>
+    <span class="tname">${esc(option.selector)}</span>
+    ${badges.map((b) => `<span class="badge">${esc(b)}</span>`).join("")}
+  </label>`;
+}
+
+const SOURCE_GROUPS = [
+  ["builtin", "built-in tools"],
+  ["global", "global tools (tool authoring)"],
+  ["collection", "collections — dynamic tool sets (collection:<name> selects all members, live)"],
+  ["conversation", "conversation-scoped tools"],
+  ["task", "task-scoped tools"],
+  ["optional-extension", "optional extensions (need per-conversation enablement)"],
+];
+
+/** The allow/deny editor for one category card. */
+function toolsEditor(cat, index) {
+  const tools = cat.tools || {allow: "*"};
+  const allowAll = tools.allow === "*";
+  const allowSet = new Set(allowAll ? [] : tools.allow);
+  const known = new Set(meta.tool_options.map((o) => o.selector));
+  const extras = (allowAll ? [] : tools.allow).filter((s) => !known.has(s));
+  let html = `<div class="field">
+    <label>tool set</label>
+    <div class="radios">
+      <label><input type="radio" name="allowmode-${index}" data-allowmode="all" ${allowAll ? "checked" : ""}> all tools (*)</label>
+      <label><input type="radio" name="allowmode-${index}" data-allowmode="list" ${allowAll ? "" : "checked"}> allow-list</label>
+    </div>
+    <p class="hint">Filters only shrink the tool set resolved for a task; <code>approvals</code> is always kept.</p>
+    <div data-toollist ${allowAll ? "hidden" : ""}>`;
+  for (const [source, title] of SOURCE_GROUPS) {
+    const options = meta.tool_options.filter((o) => o.source === source);
+    if (!options.length) continue;
+    html += `<h3>${esc(title)}</h3><div class="toolgrid">` +
+      options.map((o) => toolOptionRow(o, allowSet.has(o.selector))).join("") + `</div>`;
+  }
+  html += `<div class="field">
+      <label>extra allow selectors (comma-separated: tool names, builtin:&lt;name&gt;, collection:&lt;name&gt;)</label>
+      <input data-extra-allow value="${esc(extras.join(", "))}" placeholder="e.g. my_tool, collection:my_set">
+    </div>
+    </div>
+    <div class="field">
+      <label>deny selectors (comma-separated, applied after allow)</label>
+      <input data-deny value="${esc((tools.deny ?? []).join(", "))}" placeholder="e.g. browser, collection:dangerous_set">
+    </div>
+  </div>`;
+  return html;
+}
+
+/** Recompute one category's tools from its editor inputs. */
+function readTools(card, cat) {
+  const mode = card.querySelector("input[data-allowmode]:checked")?.dataset.allowmode ?? "all";
+  const list = card.querySelector("[data-toollist]");
+  list.hidden = mode === "all";
+  const parseList = (value) => value.split(",").map((s) => s.trim()).filter(Boolean);
+  const deny = parseList(card.querySelector("[data-deny]").value);
+  if (mode === "all") {
+    cat.tools = deny.length ? {allow: "*", deny} : {allow: "*"};
+    return;
+  }
+  const checked = [...card.querySelectorAll("input[data-tool-selector]:checked")].map((el) => el.dataset.toolSelector);
+  const extras = parseList(card.querySelector("[data-extra-allow]").value);
+  const allow = [...new Set([...checked, ...extras])];
+  cat.tools = deny.length ? {allow, deny} : {allow};
+}
+
+function categoryCard(cat, index) {
+  const isDefault = draft.default_category === cat.id;
+  const open = openCats.has(cat.id);
+  const models = meta.models.includes(cat.model) ? meta.models : [cat.model, ...meta.models];
+  return `<details class="cat" data-cat="${esc(cat.id)}" data-index="${index}" ${open ? "open" : ""}>
+    <summary>
+      <span class="name">${esc(cat.id)}</span>
+      ${isDefault ? '<span class="badge default">default</span>' : ""}
+      <span class="badge">${esc(cat.model)}</span>
+      <span class="badge">thinking: ${esc(cat.thinking_level)}</span>
+      <span class="badge">${esc(toolsSummary(cat))}</span>
+    </summary>
+    <p class="desc">${esc(cat.description)}</p>
+    <div class="row" style="margin-top:.7rem">
+      <div class="field">
+        <label>id</label>
+        <input data-f="id" value="${esc(cat.id)}" pattern="[a-z][a-z0-9_-]{0,63}" title="lowercase letters, digits, _ and -; must start with a letter">
+      </div>
+      <div class="field">
+        <label>default model</label>
+        <select data-f="model">${models.map((m) => `<option value="${esc(m)}" ${m === cat.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>
+      </div>
+      <div class="field">
+        <label>thinking level</label>
+        <select data-f="thinking_level">${meta.thinking_levels.map((l) => `<option value="${esc(l)}" ${l === cat.thinking_level ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+      </div>
+    </div>
+    <div class="field">
+      <label>description (classifier routing hint)</label>
+      <textarea data-f="description" rows="2">${esc(cat.description)}</textarea>
+    </div>
+    <div class="field">
+      <label>prompt addendum (appended to the system prompt for this category)</label>
+      <textarea data-f="prompt_append" rows="6" placeholder="Extra instructions for tasks in this category…">${esc(cat.prompt_append)}</textarea>
+    </div>
+    ${toolsEditor(cat, index)}
+    <div class="actions">
+      <button data-act="save">save changes</button>
+      <button class="ghost" data-act="duplicate">duplicate</button>
+      <button class="danger" data-act="delete">delete</button>
+    </div>
+  </details>`;
+}
+
+/** Summary badges only (no re-render, so typing never loses focus). */
+function renderBadges() {
+  $("count").textContent = draft ? draft.categories.length : 0;
+  document.querySelectorAll("details.cat").forEach((card) => {
+    const cat = draft.categories[Number(card.dataset.index)];
+    if (!cat) return;
+    const summary = card.querySelector("summary");
+    summary.querySelector(".name").textContent = cat.id;
+    const badges = summary.querySelectorAll(".badge");
+    // badges: [default?] model, thinking, tools
+    const offset = badges.length === 4 ? 1 : 0;
+    if (badges[offset]) badges[offset].textContent = cat.model;
+    if (badges[offset + 1]) badges[offset + 1].textContent = `thinking: ${cat.thinking_level}`;
+    if (badges[offset + 2]) badges[offset + 2].textContent = toolsSummary(cat);
+  });
+}
+
+function renderSettings() {
+  const config = draft;
+  $("settings").hidden = !config;
+  $("disabled").hidden = Boolean(config) || !meta;
+  $("list-actions").hidden = !config;
+  $("savebar").hidden = !meta;
+  $("reset").hidden = !meta.overridden;
+  if (!config) return;
+  $("default-category").innerHTML = config.categories.map((c) =>
+    `<option value="${esc(c.id)}" ${c.id === config.default_category ? "selected" : ""}>${esc(c.id)}</option>`).join("");
+  const cl = config.classifier || {};
+  $("classifier-info").innerHTML = [
+    ["model", cl.model], ["reclassify", cl.reclassify], ["switch threshold", cl.switch_threshold],
+    ["timeout (ms)", cl.timeout_ms], ["history budget (chars)", cl.max_context_chars], ["n turns", cl.n_turns],
+  ].filter(([, v]) => v !== undefined).map(([k, v]) => `<span class="k">${esc(k)}</span><span>${esc(v)}</span>`).join("");
+  $("file-info").innerHTML = meta.overridden
+    ? `web-UI override active: <code>${esc(meta.file)}</code> (bundled config is the reset target)`
+    : `using the bundled config; saving creates an override at <code>${esc(meta.file)}</code>`;
+}
+
+function render() {
+  renderSettings();
+  if (!draft) {
+    $("cats").innerHTML = meta && !meta.enabled ? "" : '<p class="empty">No categories.</p>';
+    $("count").textContent = 0;
+    return;
+  }
+  $("cats").innerHTML = draft.categories.map(categoryCard).join("");
+  $("count").textContent = draft.categories.length;
+  wireCards();
+}
+
+function wireCards() {
+  document.querySelectorAll("details.cat").forEach((card) => {
+    const index = Number(card.dataset.index);
+    const cat = draft.categories[index];
+    card.addEventListener("toggle", () => {
+      // Track by current id so renames keep the card open across re-renders.
+      const id = draft.categories[index]?.id;
+      if (!id) return;
+      card.open ? openCats.add(id) : openCats.delete(id);
+    });
+    card.querySelectorAll("[data-f]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const field = input.dataset.f;
+        if (field === "id") {
+          const old = cat.id;
+          cat.id = input.value.trim();
+          if (openCats.delete(old)) openCats.add(cat.id);
+          card.dataset.cat = cat.id;
+          if (draft.default_category === old) {
+            draft.default_category = cat.id;
+            renderSettings();
+          }
+        } else {
+          cat[field] = input.value;
+        }
+        markDirty();
+      });
+    });
+    card.querySelectorAll("input[data-allowmode]").forEach((radio) => {
+      radio.addEventListener("change", () => { readTools(card, cat); markDirty(); });
+    });
+    card.querySelectorAll("input[data-tool-selector], [data-extra-allow], [data-deny]").forEach((input) => {
+      input.addEventListener("input", () => { readTools(card, cat); markDirty(); });
+    });
+    card.querySelector('[data-act="save"]').addEventListener("click", save);
+    card.querySelector('[data-act="duplicate"]').addEventListener("click", () => duplicateCategory(cat.id));
+    card.querySelector('[data-act="delete"]').addEventListener("click", () => deleteCategory(cat.id));
+  });
+}
+
+$("default-category").addEventListener("change", () => {
+  draft.default_category = $("default-category").value;
+  markDirty();
+  render();
+});
+$("add-cat").addEventListener("click", addCategory);
+$("reset").addEventListener("click", reset);
+$("save").addEventListener("click", save);
+$("reload").addEventListener("click", load);
+$("enable").addEventListener("click", enableCategories);
+window.addEventListener("beforeunload", (e) => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+load();
+</script>
+{% endblock %}

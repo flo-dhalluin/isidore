@@ -34,7 +34,7 @@ export interface Settings {
   unsafeNoSandbox: boolean;
   /** ISIDORE_TOOLS_URL: the tools authoring MCP endpoint workers connect to (builtin:tools). */
   toolsUrl: string | null;
-  /** Path to the categories config file; null => categories feature off. */
+  /** Path to the bundled/env categories config (the profile editor's reset target); null => no bundled config. */
   categoriesFile?: string | null;
   /** Parsed/validated category definitions; null => categories feature off. */
   categories?: CategoriesConfig | null;
@@ -119,6 +119,8 @@ export function loadSettings(): Settings {
   }
   // Categories are opt-in via config. An explicit ISIDORE_CATEGORIES_FILE must
   // exist and validate (fail fast); otherwise use the repo default if present.
+  // The web-UI override (<stateDir>/categories.json) is layered on top by
+  // CategoriesStore in createApp, so this stays the bundled reset target.
   const envCategoriesFile = process.env.ISIDORE_CATEGORIES_FILE || null;
   let categoriesFile: string | null = null;
   let categories: CategoriesConfig | null = null;
@@ -189,6 +191,9 @@ export function loadSettings(): Settings {
 }
 
 export const tasksDir = (settings: Settings): string => join(settings.stateDir, "tasks");
+/** Writable web-UI override for the categories config (profile editor). */
+export const categoriesOverridePath = (settings: Pick<Settings, "stateDir">): string =>
+  join(settings.stateDir, "categories.json");
 export const workspacesDir = (settings: Settings): string => join(settings.stateDir, "workspaces");
 export const toolsDir = (settings: Settings): string => join(settings.stateDir, "tools");
 export const toolCacheDir = (settings: Settings): string => join(settings.stateDir, "tool-cache");

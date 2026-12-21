@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { CollectionRegistry } from "../src/collections.ts";
 import {
   buildClassifierPrompt,
   filterTools,
@@ -372,4 +373,73 @@ test("Task category fields initialize, persist through the store and tolerate le
 test("parsed default config is usable as CategoriesConfig", () => {
   const config: CategoriesConfig = parseCategoriesConfig(baseConfig());
   assert.equal(config.categories.length, 2);
+});
+
+test("parseCategoriesConfig accepts collection:<name> selectors in allow and deny", () => {
+  const raw = baseConfig();
+  raw.categories[0].tools = { allow: ["browser", "collection:research_set", "collection:col_aaaaaaaaaaaa"], deny: ["collection:dangerous_set"] };
+  const config = parseCategoriesConfig(raw);
+  assert.deepEqual(config.categories[0].tools, {
+    allow: ["browser", "collection:research_set", "collection:col_aaaaaaaaaaaa"],
+    deny: ["collection:dangerous_set"],
+  });
+  // Malformed collection selectors are still rejected.
+  for (const bad of ["collection:", "collection:UPPER", "collection:a b", "collection:*", "collections:x"]) {
+    const invalid = baseConfig();
+    invalid.categories[0].tools = { allow: [bad] };
+    assert.throws(() => parseCategoriesConfig(invalid), /invalid tool name/);
+  }
+});
+
+test("filterTools expands collection selectors to live member tools", () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-cat-col-"));
+  try {
+    const collections = new CollectionRegistry(dir);
+    const set = collections.create(
+      { name: "research_set", description: "Dynamic research tools." },
+      { scope: "global", rootId: null, taskId: null, origin: "human" },
+      { toolIds: ["tl_aaaaaaaaaaaa", "tl_bbbbbbbbbbbb"] },
+    );
+    const tools = [
+      tool("builtin:browser", "browser"),
+      tool("builtin:approvals", "approvals"),
+      tool("tl_aaaaaaaaaaaa", "member_one"),
+      tool("tl_bbbbbbbbbbbb", "member_two"),
+      tool("tl_cccccccccccc", "outsider"),
+    ];
+
+    // Allow by collection name: members + the always-kept approvals gate.
+    assert.deepEqual(
+      filterTools(tools, category({ allow: ["collection:research_set"] }), collections).map((t) => t.manifest.name),
+      ["approvals", "member_one", "member_two"],
+    );
+    // Allow by collection id works too.
+    assert.deepEqual(
+      filterTools(tools, category({ allow: [`collection:${set.id}`] }), collections).map((t) => t.manifest.name),
+      ["approvals", "member_one", "member_two"],
+    );
+    // Deny by collection removes every member but never approvals.
+    assert.deepEqual(
+      filterTools(tools, category({ allow: "*", deny: ["collection:research_set"] }), collections).map((t) => t.manifest.name),
+      ["browser", "approvals", "outsider"],
+    );
+    // Live membership: a tool added after the category was saved is picked up.
+    collections.addMember(set.id, "tl_cccccccccccc");
+    assert.deepEqual(
+      filterTools(tools, category({ allow: ["collection:research_set"] }), collections).map((t) => t.manifest.name),
+      ["approvals", "member_one", "member_two", "outsider"],
+    );
+    // Unknown collections fail closed in allow (grant nothing).
+    assert.deepEqual(
+      filterTools(tools, category({ allow: ["collection:does_not_exist"] }), collections).map((t) => t.manifest.name),
+      ["approvals"],
+    );
+    // Without a registry, collection selectors match nothing (never throw).
+    assert.deepEqual(
+      filterTools(tools, category({ allow: ["collection:research_set"] })).map((t) => t.manifest.name),
+      ["approvals"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
