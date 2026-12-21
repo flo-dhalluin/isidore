@@ -7,8 +7,8 @@
  */
 export const MODEL_WHITELIST: readonly string[] = [
   "openrouter/deepseek/deepseek-flash-latest",
-  "openrouter/mistral/mistral-5-flash",
-  "openrouter/mistral/mistral-5-nano",
+  "openrouter/mistralai/mistral-5-flash",
+  "openrouter/mistralai/mistral-5-nano",
   "openrouter/google/gemma-4-26b-a4b-it",
   "openrouter/qwen/qwen4-max",
   "openrouter/google/gemini-4-hydrogen"
