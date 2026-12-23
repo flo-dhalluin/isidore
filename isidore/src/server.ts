@@ -323,6 +323,7 @@ export async function createApp(
   const logos = [
     ["loutre-tete.svg", "image/svg+xml"],
     ["loutre-tete.png", "image/png"],
+    ["loutre-tete.jpg", "image/jpeg"],
   ] as const;
   for (const [name, type] of logos) {
     app.get(`/${name}`, async (_request, reply) => {

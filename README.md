@@ -163,10 +163,12 @@ no public URL or open port. A [webhook](#webhook-optional) is optional.
 
 1. **Create the bot**: in Telegram, talk to [@BotFather](https://t.me/BotFather),
    send `/newbot`, pick a name and username, and copy the token
-   (`123456789:AA...`). Then send BotFather `/setuserpic`, pick the bot, and
-   upload [`loutre-tete.png`](loutre-tete.png) (isidore also serves it at
-   `/loutre-tete.png`). The Bot API cannot change a bot's profile photo, so
-   this one-time BotFather step is the only way to set the logo as its avatar.
+   (`123456789:AA...`). On startup, when the bot does not yet have a profile
+   photo, isidore automatically sets
+   [`isidore/templates/loutre-tete.jpg`](isidore/templates/loutre-tete.jpg) as
+   its avatar via `setMyProfilePhoto` (also served at `/loutre-tete.jpg`,
+   alongside `/loutre-tete.png`); you can still override it anytime via
+   BotFather's `/setuserpic`.
 2. **Find your chat id**: send your bot any message (for a group, add the bot to
    the group and post in it first), then, *before* isidore starts polling with
    that token (polling consumes the updates):

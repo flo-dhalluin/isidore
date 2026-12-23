@@ -15,11 +15,21 @@ import { TelegramBot, deriveWebhookSecret, type TelegramOptions } from "../src/t
 import { ToolRegistry, type ToolInput } from "../src/tools.ts";
 import { uploadPath } from "../src/uploads.ts";
 
-type Call = { method: string; body: any };
+type Call = { method: string; body: any; raw?: Buffer };
+
+interface FakeApiOptions {
+  profilePhotosCount?: number;
+  failMethods?: Set<string>;
+}
 
 /** A fake Bot API recording every call; getUpdates returns nothing after a short wait. */
-async function fakeApi(files: Record<string, Buffer> = {}): Promise<{ server: Server; base: string; calls: Call[] }> {
+async function fakeApi(
+  files: Record<string, Buffer> = {},
+  options: FakeApiOptions = {},
+): Promise<{ server: Server; base: string; calls: Call[] }> {
   const calls: Call[] = [];
+  const profilePhotosCount = options.profilePhotosCount ?? 0;
+  const failMethods = options.failMethods ?? new Set<string>();
   const server = createServer((request, response) => {
     const url = request.url ?? "";
     if (request.method === "GET" && url.includes("/file/bot")) {
@@ -38,19 +48,26 @@ async function fakeApi(files: Record<string, Buffer> = {}): Promise<{ server: Se
       response.end(data);
       return;
     }
-    let raw = "";
-    request.on("data", (chunk) => (raw += chunk));
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     request.on("end", () => {
+      const rawBuf = Buffer.concat(chunks);
+      const raw = rawBuf.toString("utf8");
       const method = url.split("?")[0].split("/").pop() ?? "";
       let body: any = null;
       if (raw) {
         try {
           body = JSON.parse(raw);
         } catch {
-          body = raw; // multipart form (sendPhoto)
+          body = raw; // multipart form (sendPhoto, setMyProfilePhoto)
         }
       }
-      calls.push({ method, body });
+      calls.push({ method, body, raw: rawBuf });
+      if (failMethods.has(method)) {
+        response.statusCode = 400;
+        response.end(JSON.stringify({ ok: false, description: `${method} failed` }));
+        return;
+      }
       if (method === "getFile") {
         const fileId = String(body?.file_id ?? "");
         const filePath = `photos/${fileId}.bin`;
@@ -67,7 +84,17 @@ async function fakeApi(files: Record<string, Buffer> = {}): Promise<{ server: Se
         );
         return;
       }
-      const result = method === "getUpdates" ? [] : method === "sendPhoto" ? { photo: [{ file_id: "logo-file" }] } : true;
+      const result =
+        method === "getUpdates"
+          ? []
+          : method === "sendPhoto"
+            ? { photo: [{ file_id: "logo-file" }] }
+            : method === "getUserProfilePhotos"
+              ? {
+                  total_count: profilePhotosCount,
+                  photos: profilePhotosCount > 0 ? [[{ file_id: "existing-avatar" }]] : [],
+                }
+              : true;
       setTimeout(() => response.end(JSON.stringify({ ok: true, result })), method === "getUpdates" ? 20 : 0);
     });
   });
@@ -121,9 +148,19 @@ test("webhook mode registers the webhook and handles authenticated updates", asy
     await bot.run();
     const secret = deriveWebhookSecret("123:abc");
     assert.match(secret, /^[A-Za-z0-9_-]{1,256}$/);
-    assert.deepEqual(api.calls.map((c) => c.method), ["setWebhook"]);
+    assert.deepEqual(
+      api.calls.map((c) => c.method),
+      ["setWebhook", "getUserProfilePhotos", "setMyProfilePhoto"],
+    );
     assert.equal(api.calls[0].body.url, "https://example.com/telegram/webhook");
     assert.equal(api.calls[0].body.secret_token, secret);
+    assert.deepEqual(api.calls[1].body, { user_id: 123, limit: 1 });
+    const avatarForm = String(api.calls[2].body);
+    assert.match(avatarForm, /name="photo"\r\n\r\n\{"type":"static","photo":"attach:\/\/profile_photo"\}/);
+    assert.match(avatarForm, /name="profile_photo"; filename="loutre-tete\.jpg"/);
+    assert.match(avatarForm, /Content-Type: image\/jpeg/);
+    const expectedJpg = readFileSync(join(import.meta.dirname, "..", "templates", "loutre-tete.jpg"));
+    assert.ok(api.calls[2].raw?.includes(expectedJpg), "setMyProfilePhoto payload must contain loutre-tete.jpg bytes");
 
     const update = { update_id: 7, message: { chat: { id: 42 }, text: "hello" } };
     assert.equal(bot.handleWebhook("wrong", update), false);
@@ -155,11 +192,58 @@ test("polling mode clears any webhook, then long-polls", async () => {
     assert.equal(bot.mode, "polling");
     const running = bot.run();
     await until(() => api.calls.some((c) => c.method === "getUpdates"));
-    assert.equal(api.calls[0].method, "deleteWebhook");
+    assert.deepEqual(
+      api.calls.slice(0, 3).map((c) => c.method),
+      ["deleteWebhook", "getUserProfilePhotos", "setMyProfilePhoto"],
+    );
     await bot.stop();
     await running;
   } finally {
     api.server.close();
+  }
+});
+
+test("profile photo setup skips upload when bot already has an avatar and tolerates API errors", async () => {
+  // Already has an avatar -> getUserProfilePhotos returns total_count: 1, no setMyProfilePhoto call.
+  {
+    const api = await fakeApi({}, { profilePhotosCount: 1 });
+    const { runner, store } = stubs();
+    const bot = new TelegramBot("123:abc", runner, store, new Set(), {
+      apiBase: api.base,
+      webhookUrl: "https://example.com/telegram/webhook",
+    });
+    try {
+      await bot.run();
+      assert.deepEqual(
+        api.calls.map((c) => c.method),
+        ["setWebhook", "getUserProfilePhotos"],
+      );
+    } finally {
+      await bot.stop();
+      api.server.close();
+    }
+  }
+
+  // setMyProfilePhoto failure does not block webhook startup or polling.
+  {
+    const api = await fakeApi({}, { failMethods: new Set(["setMyProfilePhoto"]) });
+    const { runner, store } = stubs();
+    const bot = new TelegramBot("123:abc", runner, store, new Set(), {
+      apiBase: api.base,
+      pollTimeout: 0,
+    });
+    try {
+      const running = bot.run();
+      await until(() => api.calls.some((c) => c.method === "getUpdates"));
+      assert.deepEqual(
+        api.calls.slice(0, 3).map((c) => c.method),
+        ["deleteWebhook", "getUserProfilePhotos", "setMyProfilePhoto"],
+      );
+      await bot.stop();
+      await running;
+    } finally {
+      api.server.close();
+    }
   }
 });
 

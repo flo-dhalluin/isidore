@@ -528,9 +528,10 @@ Credentials and approvals narrow, but do not change, that model:
 ## Telegram
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
-   For the bot avatar, send BotFather `/setuserpic` and upload
-   `templates/loutre-tete.png` (also served at `/loutre-tete.png`); the Bot API
-   has no method to set a bot's profile photo.
+   On startup, when the bot has no profile photo yet, isidore automatically
+   sets `templates/loutre-tete.jpg` as its avatar via `setMyProfilePhoto`
+   (also served at `/loutre-tete.jpg`, alongside `/loutre-tete.png`); you can
+   still override it manually with BotFather's `/setuserpic`.
 2. Send the bot a message, then find your chat id (e.g. with
    `https://api.telegram.org/bot<token>/getUpdates`).
 3. Write the token to a 0600 file and set `ISIDORE_TELEGRAM_TOKEN_FILE` (its

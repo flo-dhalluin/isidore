@@ -331,6 +331,7 @@ export class TelegramBot {
             secret_token: this.webhookSecret,
             allowed_updates: ["message", "callback_query"],
           });
+          await this.ensureProfilePhoto();
           return;
         }
         // getUpdates is refused while a webhook is set (e.g. from a previous run).
@@ -341,7 +342,43 @@ export class TelegramBot {
         await new Promise((resolve) => setTimeout(resolve, 5000));
       }
     }
+    await this.ensureProfilePhoto();
     await this.poll();
+  }
+
+  /**
+   * Set the bot's Telegram profile photo to the isidore logo when it does not
+   * already have an avatar (Bot API 9.4 `setMyProfilePhoto`, static JPEG only).
+   * Best-effort: failures are logged and never prevent the bot from running.
+   */
+  private async ensureProfilePhoto(): Promise<void> {
+    if (this.stopped) return;
+    try {
+      if (/^\d+$/.test(this.botId)) {
+        const current = (await this.call("getUserProfilePhotos", {
+          user_id: Number(this.botId),
+          limit: 1,
+        })) as { total_count?: unknown } | null;
+        if (typeof current?.total_count === "number" && current.total_count > 0) return;
+      }
+      if (this.stopped) return;
+      const source = readTemplateAsset("loutre-tete.jpg");
+      const jpg = new Uint8Array(source.length);
+      jpg.set(source);
+      const form = new FormData();
+      form.append("photo", JSON.stringify({ type: "static", photo: "attach://profile_photo" }));
+      form.append("profile_photo", new Blob([jpg], { type: "image/jpeg" }), "loutre-tete.jpg");
+      const response = await fetch(`${this.apiBase}/bot${this.token}/setMyProfilePhoto`, {
+        method: "POST",
+        body: form,
+      });
+      const data = (await response.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (!response.ok || data.ok === false) {
+        throw new Error(`setMyProfilePhoto: ${data.description ?? response.status}`);
+      }
+    } catch (error) {
+      console.error(`telegram: profile photo setup failed: ${String(error)}`);
+    }
   }
 
   /** Handle a webhook request. Returns false when the secret header does not match. */
