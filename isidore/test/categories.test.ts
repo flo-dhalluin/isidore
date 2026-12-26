@@ -312,11 +312,12 @@ test("buildClassifierPrompt includes categories, descriptions, default and curre
   assert.match(unknown, /first turn/i);
 });
 
-test("Task category fields initialize, persist through the store and tolerate legacy records", () => {
+test("Task category and effective-model fields initialize, persist and tolerate legacy records", () => {
   const dir = mkdtempSync(join(tmpdir(), "isidore-categories-store-"));
   try {
     const store = new TaskStore(dir);
     const fresh = createTask("hello");
+    assert.equal(fresh.effective_model, null);
     assert.equal(fresh.category, null);
     assert.equal(fresh.category_source, null);
     assert.equal(fresh.category_candidate, null);
@@ -324,6 +325,7 @@ test("Task category fields initialize, persist through the store and tolerate le
 
     const task = store.add(
       createTask("classified", {
+        effective_model: "openrouter/test/model",
         category: "plan-research",
         category_source: "classifier",
         category_candidate: "complex-coordination",
@@ -331,6 +333,7 @@ test("Task category fields initialize, persist through the store and tolerate le
       }),
     );
     const reloaded = new TaskStore(dir).get(task.id);
+    assert.equal(reloaded?.effective_model, "openrouter/test/model");
     assert.equal(reloaded?.category, "plan-research");
     assert.equal(reloaded?.category_source, "classifier");
     assert.equal(reloaded?.category_candidate, "complex-coordination");
@@ -342,6 +345,7 @@ test("Task category fields initialize, persist through the store and tolerate le
       JSON.stringify({ id: "t_legacycat00", prompt: "old", status: "succeeded" }),
     );
     const legacy = new TaskStore(dir).get("t_legacycat00");
+    assert.equal(legacy?.effective_model, null);
     assert.equal(legacy?.category, null);
     assert.equal(legacy?.category_source, null);
     assert.equal(legacy?.category_candidate, null);
@@ -354,6 +358,7 @@ test("Task category fields initialize, persist through the store and tolerate le
         id: "t_corruptcat00",
         prompt: "corrupt",
         status: "succeeded",
+        effective_model: 123,
         category: 123,
         category_source: "bogus",
         category_candidate: { id: "x" },
@@ -361,6 +366,7 @@ test("Task category fields initialize, persist through the store and tolerate le
       }),
     );
     const corrupt = new TaskStore(dir).get("t_corruptcat00");
+    assert.equal(corrupt?.effective_model, null);
     assert.equal(corrupt?.category, null);
     assert.equal(corrupt?.category_source, null);
     assert.equal(corrupt?.category_candidate, null);

@@ -67,6 +67,8 @@ export interface Task {
   error: string | null;
   origin: string;
   model: string | null;
+  /** Model resolved for this turn, including category selection; null until dispatch. */
+  effective_model: string | null;
   /** Selected task category id, or null when categories are off / not yet assigned. */
   category: string | null;
   /** How the current category was chosen; null when unset. */
@@ -148,6 +150,7 @@ export function createTask(prompt: string, overrides: Partial<Task> = {}): Task 
     error: null,
     origin: "web",
     model: null,
+    effective_model: null,
     category: null,
     category_source: null,
     category_candidate: null,
@@ -181,6 +184,7 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "error",
   "origin",
   "model",
+  "effective_model",
   "category",
   "category_source",
   "category_candidate",
@@ -212,8 +216,9 @@ function fromDict(data: Record<string, unknown>): Task {
   if (!Array.isArray(task.uploads)) task.uploads = [];
   if (!Array.isArray(task.tool_calls)) task.tool_calls = [];
   if (!Array.isArray(task.warnings)) task.warnings = [];
-  // Category fields are also sanitized so corrupt types cannot leak into
-  // routing logic or API responses.
+  // Category and resolved-model fields are also sanitized so corrupt types
+  // cannot leak into routing logic or API responses.
+  task.effective_model = typeof task.effective_model === "string" ? task.effective_model : null;
   task.category = typeof task.category === "string" ? task.category : null;
   task.category_candidate =
     typeof task.category_candidate === "string" ? task.category_candidate : null;

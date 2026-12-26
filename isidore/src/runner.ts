@@ -1197,6 +1197,11 @@ export class Runner {
     const categories = this.categories();
     const categoryDef = categories ? findCategory(categories, task.category) : undefined;
     const effectiveModel = task.model ?? categoryDef?.model ?? this.model;
+    // Keep the explicit override in task.model unchanged: follow-ups inherit
+    // that field, while this snapshot records what the current turn actually used.
+    task.effective_model = effectiveModel;
+    this.store.update(task);
+    this.notify(task);
     const uploads = Array.isArray(task.uploads) ? task.uploads : [];
     // Vision gating happens service-side, before any token is minted or worker
     // spawned; unknown/unavailable capabilities fail closed (null or false).
