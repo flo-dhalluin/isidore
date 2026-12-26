@@ -263,7 +263,7 @@ test("json mode captures tool calls and does not duplicate streamed text", async
     const events = [
       { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "thinking" } },
       { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "thinking" }] } },
-      { type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "a.txt" } },
+      { type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "a.txt", pattern: "x".repeat(240), options: { recursive: true } } },
       { type: "tool_execution_end", toolCallId: "c1", toolName: "read", isError: false, durationMs: 12 },
       { type: "tool_execution_start", toolCallId: "c2", toolName: "bash", args: { command: "ls" } },
       { type: "tool_execution_end", toolCallId: "c2", toolName: "bash", isError: true },
@@ -291,6 +291,8 @@ test("json mode captures tool calls and does not duplicate streamed text", async
       [["read", "ok"], ["bash", "error"]],
     );
     assert.equal(task.tool_calls[0].duration_ms, 12);
+    assert.ok(task.tool_calls[0].args.length > 200);
+    assert.deepEqual(JSON.parse(task.tool_calls[0].args), events[2].args);
     await runner.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
