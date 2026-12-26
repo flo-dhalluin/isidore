@@ -115,6 +115,62 @@ export interface SubagentExtensionOptions {
   cwd?: string;
   /** Pi agent dir; defaults to the calling process's PI_CODING_AGENT_DIR. */
   agentDir?: string;
+  /** Parent conversation session; child transcripts and usage are copied here. */
+  parentSessionManager?: SessionManager;
+}
+
+export const SUBAGENT_TRANSCRIPT_ENTRY = "isidore.subagent.transcript";
+
+export interface SubagentTranscriptMetadata {
+  agent: string;
+  task: string;
+  model?: string;
+}
+
+/**
+ * Preserve a child's complete raw session in the parent JSONL without adding
+ * it to the parent LLM context. Separate usage entries make child consumption
+ * visible to session accounting; nesting the messages as custom data avoids
+ * counting them a second time as parent assistant messages.
+ */
+export function persistSubagentSession(
+  parent: SessionManager,
+  child: SessionManager,
+  metadata: SubagentTranscriptMetadata,
+): void {
+  const entries = child.getEntries();
+  parent.appendCustomEntry(SUBAGENT_TRANSCRIPT_ENTRY, {
+    version: 1,
+    ...metadata,
+    header: child.getHeader(),
+    entries,
+  });
+  const note = `${metadata.agent}: ${metadata.task.slice(0, 160)}`;
+  const [fallbackProvider, ...modelParts] = (metadata.model ?? "unknown/unknown").split("/");
+  const fallbackModel = modelParts.join("/") || fallbackProvider;
+  for (const entry of entries) {
+    if (entry.type === "usage") {
+      parent.appendUsage("subagent", entry.provider, entry.model, entry.usage, note);
+      continue;
+    }
+    if (entry.type === "compaction" || entry.type === "branch_summary") {
+      if (entry.usage) parent.appendUsage("subagent", fallbackProvider, fallbackModel, entry.usage, note);
+      continue;
+    }
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "assistant") {
+      parent.appendUsage(
+        "subagent",
+        message.provider,
+        message.responseModel ?? message.model,
+        message.usage,
+        note,
+      );
+    } else if (message.role === "toolResult" && message.usage) {
+      parent.appendUsage("subagent", fallbackProvider, fallbackModel, message.usage, note);
+    }
+  }
 }
 
 type SubagentMode = "single" | "parallel" | "chain";
@@ -293,6 +349,7 @@ async function runChild(
   const cwd = opts.cwd ?? ctx.cwd;
   const agentDir = opts.agentDir ?? getAgentDir();
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | null = null;
+  let childSessionManager: SessionManager | null = null;
   let unsubscribe: (() => void) | undefined;
   let abortListener: (() => void) | undefined;
   try {
@@ -321,6 +378,7 @@ async function runChild(
       ],
     });
     await resourceLoader.reload();
+    childSessionManager = SessionManager.inMemory(cwd);
     const created = await createAgentSession({
       cwd,
       agentDir,
@@ -329,7 +387,7 @@ async function runChild(
       thinkingLevel: selection.thinkingLevel,
       resourceLoader,
       settingsManager,
-      sessionManager: SessionManager.inMemory(cwd),
+      sessionManager: childSessionManager,
       tools: profile.tools,
     });
     session = created.session;
@@ -374,6 +432,13 @@ async function runChild(
     if (signal?.aborted) return { ...base, status: "aborted", output: "", error: "Subagent was aborted" };
     return { ...base, status: "failed", output: "", error: message };
   } finally {
+    if (opts.parentSessionManager && childSessionManager) {
+      persistSubagentSession(opts.parentSessionManager, childSessionManager, {
+        agent: profile.name,
+        task,
+        ...(resolvedModelRef ? { model: resolvedModelRef } : {}),
+      });
+    }
     if (signal && abortListener) signal.removeEventListener("abort", abortListener);
     unsubscribe?.();
     try {
