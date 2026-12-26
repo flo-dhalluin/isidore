@@ -73,8 +73,9 @@
            padding: .55rem .6rem; font: inherit; }
   .row { display: flex; gap: .6rem; flex-wrap: wrap; margin-top: .6rem; align-items: center; }
   .row .grow { flex: 1 1 12rem; }
-  button { background: var(--accent); color: #fff; border: 0; padding: .55rem .9rem; font: inherit; cursor: pointer; }
-  button.ghost { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  button, a.button { background: var(--accent); color: #fff; border: 0; padding: .55rem .9rem; font: inherit; cursor: pointer; }
+  button.ghost, a.button.ghost { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  a.button:hover { text-decoration: none; }
   button.danger { background: transparent; color: #c53030; border: 1px solid var(--line); }
   button:disabled { opacity: .5; cursor: default; }
   .hint { color: var(--muted); font-size: .8rem; margin-top: .4rem; }
@@ -117,7 +118,9 @@
   <a id="back" href="/">← tasks</a>
   <span class="spacer"></span>
   <span class="id" id="root"></span>
+  <span class="badge" id="conversation-cost" title="Conversation token and cost usage"></span>
   <span class="status" id="status"></span>
+  <a class="button ghost" id="transcript" hidden download title="Download the complete raw Pi JSONL transcript, including tool arguments/replies and subagents">raw transcript</a>
   <button class="ghost" id="stop" hidden title="Interrupt the agent gracefully — partial output and session are kept">stop</button>
   <button class="ghost" id="cancel" hidden title="Force-kill the worker and its whole process tree">cancel</button>
   <button class="danger" id="delete" hidden>delete</button>
@@ -446,6 +449,39 @@ async function refreshExtensions() {
 
 const busy = (status) => status === "queued" || status === "running";
 const spinner = (status) => (busy(status) ? '<span class="spinner" aria-hidden="true"></span>' : "");
+
+function fmtTokens(value) {
+  return new Intl.NumberFormat(undefined, {maximumFractionDigits: 0}).format(Number(value) || 0);
+}
+
+function fmtCost(value) {
+  const amount = Number(value) || 0;
+  if (amount > 0 && amount < 0.000001) return "$" + amount.toExponential(2);
+  return "$" + amount.toFixed(amount < 1 ? 6 : 4);
+}
+
+function usageDetails(label, usage) {
+  return `${label}: ${fmtTokens(usage.total_tokens)} tokens · ${fmtCost(usage.cost_usd)}\n` +
+    `input ${fmtTokens(usage.input)} · output ${fmtTokens(usage.output)} · ` +
+    `cache read ${fmtTokens(usage.cache_read)} · cache write ${fmtTokens(usage.cache_write)}` +
+    `\nreasoning ${fmtTokens(usage.reasoning)} (included in output)`;
+}
+
+function renderUsage(usage) {
+  const el = $("conversation-cost");
+  if (!usage || !usage.total) { el.hidden = true; return; }
+  const total = usage.total;
+  const subagents = usage.subagents;
+  const hasSubagents = subagents && (subagents.total_tokens > 0 || subagents.cost_usd > 0);
+  const estimated = !total.provider_reported && (total.total_tokens > 0 || total.cost_usd > 0);
+  el.hidden = false;
+  el.textContent = `${estimated ? "~" : ""}${fmtCost(total.cost_usd)} · ${fmtTokens(total.total_tokens)} tokens` +
+    (hasSubagents ? ` · subagents ${fmtCost(subagents.cost_usd)}` : "");
+  el.title = usageDetails("Main conversation", usage.main) + "\n\n" +
+    usageDetails("Subagents", subagents) + "\n\n" + usageDetails("Total", total) +
+    `\n\n${total.provider_reported ? "Total cost reported by OpenRouter (USD)." : "Total uses OpenRouter-reported costs where available and catalog estimates otherwise (USD)."}`;
+}
+
 // Remember which tool accordions are expanded, so the 2s refresh keeps them open.
 const openTools = new Set();
 
@@ -587,6 +623,9 @@ async function refreshApprovals() {
 
 function render(data) {
   $("root").textContent = data.id;
+  renderUsage(data.usage);
+  $("transcript").href = "/api/tasks/" + encodeURIComponent(ROOT) + "/transcript";
+  $("transcript").hidden = !data.turns.length;
   conversationHasImages = data.turns.some((t) => Array.isArray(t.uploads) && t.uploads.some((u) => u.kind !== "file"));
   const last = data.turns[data.turns.length - 1];
   conversationModel = last && last.model ? last.model : null;

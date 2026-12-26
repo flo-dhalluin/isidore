@@ -277,6 +277,20 @@ async function main(): Promise<number> {
   const approvalWait = (event: ApprovalWaitEvent): void => {
     process.stdout.write(`${JSON.stringify({ type: "approval_wait", ...event })}\n`);
   };
+
+  // A conversation keeps one session per workspace, keyed by the root task id.
+  // Create it before loading extensions so subagents can persist their raw
+  // transcripts and usage into this parent session while tools are running.
+  let sessionManager: SessionManager;
+  if (request.sessionId) {
+    const existing = SessionManager.findById(cwd, request.sessionId, sessionDir);
+    sessionManager = existing
+      ? SessionManager.open(existing, sessionDir)
+      : SessionManager.create(cwd, sessionDir, { id: request.sessionId });
+  } else {
+    sessionManager = SessionManager.create(cwd, sessionDir);
+  }
+
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -294,7 +308,7 @@ async function main(): Promise<number> {
         );
       },
       ...(subagentEnabled
-        ? [createSubagentExtension({ modelRuntime, defaultModel: model, defaultThinkingLevel: thinkingLevel, cwd, agentDir })]
+        ? [createSubagentExtension({ modelRuntime, defaultModel: model, defaultThinkingLevel: thinkingLevel, cwd, agentDir, parentSessionManager: sessionManager })]
         : []),
       createRegistryExtension({
         tools,
@@ -314,17 +328,6 @@ async function main(): Promise<number> {
   await resourceLoader.reload();
 
   const settingsManager = SettingsManager.create(cwd, agentDir);
-
-  // A conversation keeps one session per workspace, keyed by the root task id.
-  let sessionManager: SessionManager;
-  if (request.sessionId) {
-    const existing = SessionManager.findById(cwd, request.sessionId, sessionDir);
-    sessionManager = existing
-      ? SessionManager.open(existing, sessionDir)
-      : SessionManager.create(cwd, sessionDir, { id: request.sessionId });
-  } else {
-    sessionManager = SessionManager.create(cwd, sessionDir);
-  }
 
   const { session } = await createAgentSession({
     cwd,

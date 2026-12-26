@@ -21,6 +21,8 @@ import { TaskStore, isDone, newId, publicTask, rootId, type Task, type Upload } 
 import { readTemplateAsset, renderTemplate } from "./templates.ts";
 import { TokenRegistry } from "./tokens.ts";
 import { ToolRegistry } from "./tools.ts";
+import { findConversationTranscript } from "./transcript.ts";
+import { emptyConversationUsage, readConversationUsage } from "./usage.ts";
 import {
   OPTIONAL_EXTENSIONS,
   isOptionalExtensionName,
@@ -643,6 +645,25 @@ export async function createApp(
     return publicTask(task);
   });
 
+  // Raw Pi JSONL, including untruncated tool arguments/replies and embedded
+  // subagent transcripts. Admin-only because raw tool payloads may contain
+  // sensitive data that is not intended for task-token callers.
+  app.get("/api/tasks/:taskId/transcript", async (request, reply) => {
+    const auth = resolveAuth(request, adminToken, tokens);
+    if (auth?.kind !== "admin") return deny(reply);
+    const task = store.get((request.params as { taskId: string }).taskId);
+    if (!task) return notFound(reply);
+    const root = rootId(task);
+    const path = findConversationTranscript(workspacesDir(settings), root);
+    if (!path) return notFound(reply);
+    return reply
+      .header("Content-Type", "application/x-ndjson; charset=utf-8")
+      .header("Content-Disposition", contentDisposition(`${root}.jsonl`))
+      .header("X-Content-Type-Options", "nosniff")
+      .header("Cache-Control", "private, no-store")
+      .send(createReadStream(path));
+  });
+
   // Download one artifact published with send_file. Auth is the same as the
   // rest of the API; the task token scope keeps conversations isolated. The
   // response is always an attachment with nosniff, so agent-authored HTML/SVG
@@ -790,8 +811,16 @@ export async function createApp(
     const task = store.get((request.params as { taskId: string }).taskId);
     if (!task) return notFound(reply);
     if (auth.kind === "task" && rootId(task) !== auth.scope.rootId) return notFound(reply);
-    const turns = store.thread(rootId(task));
-    return { id: rootId(task), running: turns.some((turn) => !isDone(turn)), turns: turns.map(publicTask) };
+    const root = rootId(task);
+    const turns = store.thread(root);
+    const transcript = findConversationTranscript(workspacesDir(settings), root);
+    const usage = transcript ? readConversationUsage(transcript) : emptyConversationUsage();
+    return {
+      id: root,
+      running: turns.some((turn) => !isDone(turn)),
+      turns: turns.map(publicTask),
+      usage,
+    };
   });
 
   // Optional built-in extensions are scoped to ONE task/conversation, never
