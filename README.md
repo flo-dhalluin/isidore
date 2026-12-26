@@ -80,6 +80,53 @@ ISIDORE_IMAGE_TAG=v1.2.3 docker compose -f compose.yaml -f compose.images.yaml u
 The images are `ghcr.io/<owner>/isidore`, `ghcr.io/<owner>/isidore-browser` and
 `ghcr.io/<owner>/isidore-scheduler`.
 
+## Manual deployment (GitHub Actions)
+
+`.github/workflows/deploy.yml` runs only when manually dispatched from `main`. It
+first reuses the images workflow to publish images tagged `sha-<short>` for that
+exact commit, then runs `deploy/launch.sh` with `APP_ONLY=1`. Deployments are
+serialized and use the `production` GitHub environment.
+
+The workflow assumes the instance is already running and fully provisioned. It
+checks SSH and Docker, syncs the application and credentials, pulls the images,
+and recreates the compose services. It does **not** create a server, run
+cloud-init, install/configure nginx, or issue/renew certificates; reverse proxy
+and TLS must already be configured. Connection defaults match `launch.sh`:
+`flo@isidore.flal.net` and `/home/flo/isidore`.
+
+The deploy job needs a **dedicated Linux self-hosted runner** with the custom
+label `deploy`, outbound IPv6 connectivity, and SSH access to the existing
+instance. Standard GitHub-hosted runners cannot reliably reach an IPv6-only
+host. The runner also needs `bash`, `git`, `ssh`, `scp`, `tar`, and standard GNU
+coreutils. Register it under **Settings → Actions → Runners → New self-hosted
+runner** and add the `deploy` label. Prefer an ephemeral/dedicated runner because
+deployment credentials are written to its temporary directory (and removed after
+the job).
+
+### Required secrets
+
+Add these under **Settings → Environments → `production` → Environment secrets**
+(recommended), or under **Settings → Secrets and variables → Actions → Secrets →
+New repository secret**. Use the raw values, not base64-encoded values.
+
+| Name | Value |
+|---|---|
+| `DEPLOY_SSH_KEY` | Complete private key (including `BEGIN`/`END` lines) authorized in the existing instance's `authorized_keys` |
+| `OPENROUTER_KEY` | OpenRouter API key, without a file path or extra quotes |
+| `ISIDORE_TOKEN` | Stable isidore admin token; generate a new one with `openssl rand -hex 32`, or reuse the existing deployment's token |
+
+### Optional Telegram secrets
+
+Set `TELEGRAM_TOKEN` to the BotFather token and `TELEGRAM_CHATS` to the
+comma-separated allowed chat IDs. `TELEGRAM_WEBHOOK_URL` is optional and must end
+in `/telegram/webhook`. If `TELEGRAM_TOKEN` is omitted, `launch.sh` deliberately
+disables Telegram on the deployment; set it on every deploy to preserve an
+existing bot.
+
+Optionally require reviewers on the `production` environment before it can access
+these secrets. Then start a deployment from **Actions → deploy → Run workflow**,
+with **Branch: main**.
+
 ## Configuration
 
 Compose reads these from the environment (or a `.env` file beside
