@@ -3,12 +3,14 @@ name: images
 # Build the three service images and publish them to the GitHub Container
 # Registry. The published images are consumed by compose.images.yaml (see the
 # "Prebuilt images" section in README.md). Images are built and published on
-# pushes to main, version tags (v*), or manual dispatch.
+# pushes to main, version tags (v*), manual dispatch, or the manual deploy
+# workflow (which waits for the images before running deploy/launch.sh).
 on:
   push:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

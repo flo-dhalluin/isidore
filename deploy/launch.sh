@@ -17,6 +17,12 @@
 # key matching cloud-config's ssh_authorized_keys (flo@dopey), and an OpenRouter
 # key file. DNS: isidore.flal.net AAAA -> the host's ::cc address in the /64.
 #
+# For an already-provisioned host, APP_ONLY=1 skips Scaleway, cloud-init, nginx
+# and Let's Encrypt. It only checks SSH/Docker, syncs the app and credentials,
+# and recreates the compose services. The host's reverse proxy/TLS must already
+# be configured:
+#   APP_ONLY=1 OPENROUTER_KEY_FILE=~/keys/or.key ./launch.sh
+#
 # Override anything with env vars, e.g.:
 #   OPENROUTER_KEY_FILE=~/keys/or.key LETSENCRYPT_EMAIL=me@flal.net ./launch.sh
 #   SSH_TARGET=2001:db8:...:cc ./launch.sh   # bypass DNS / use the raw IPv6
@@ -69,6 +75,7 @@ TELEGRAM_CHATS=${TELEGRAM_CHATS:-${ISIDORE_TELEGRAM_CHATS:-}}
 TELEGRAM_WEBHOOK_URL=${TELEGRAM_WEBHOOK_URL:-${ISIDORE_TELEGRAM_WEBHOOK_URL:-}}
 LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL:-admin@flal.net}
 SSH_KEY=${SSH_KEY:-}                  # optional private key path (ssh -i)
+APP_ONLY=${APP_ONLY:-0}               # 1 = update an existing host, no infra changes
 WAIT_TIMEOUT=${WAIT_TIMEOUT:-1800}    # seconds allowed for boot + cloud-init
 PI_WEB_PACKAGE=${PI_WEB_PACKAGE:-}    # empty => pi-web-access
 # Images are pulled from GHCR (published by .github/workflows/images.yml), never
@@ -113,12 +120,20 @@ log()    { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die()    { printf 'error: %s\n' "$*" >&2; exit 1; }
 ssh_run(){ ssh "${SSH_OPTS[@]}" "$ssh_host" "$@"; }
 
+case "$APP_ONLY" in
+  0|1) ;;
+  *) die "APP_ONLY must be 0 or 1 (got: $APP_ONLY)" ;;
+esac
+
 # ---------------------------------------------------------------- preflight ---
 log "Preflight"
-for bin in scw ssh scp tar find sort xargs sha256sum cut; do
+for bin in ssh scp tar find sort xargs sha256sum cut; do
   command -v "$bin" >/dev/null || die "missing $bin"
 done
-[ -f "$CLOUD_INIT" ] || die "missing $CLOUD_INIT"
+if [ "$APP_ONLY" != "1" ]; then
+  command -v scw >/dev/null || die "missing scw"
+  [ -f "$CLOUD_INIT" ] || die "missing $CLOUD_INIT"
+fi
 [ -s "$OPENROUTER_KEY_FILE" ] || die \
   "OpenRouter key missing/empty: $OPENROUTER_KEY_FILE (set OPENROUTER_KEY_FILE)"
 SOURCE_STAMP=$(source_stamp)
@@ -146,51 +161,59 @@ if [ -n "$TELEGRAM_WEBHOOK_URL" ]; then
   echo "  telegram: webhook $TELEGRAM_WEBHOOK_URL"
 fi
 
-# ------------------------------------------------------------- create server ---
-log "Server '$SERVER_NAME' (IPv6-only, reserved flexible IP $FLEXIBLE_IP_ID)"
-existing=$(scw instance server list "name=$SERVER_NAME" -o json 2>/dev/null || true)
-if [[ "$existing" == *'"id"'* ]]; then
-  echo "  already exists — reusing (won't recreate)"
+if [ "$APP_ONLY" = "1" ]; then
+  # ---------------------------------------------------------- existing server ---
+  log "Using existing server at $ssh_host (application-only deploy)"
+  ssh_run true >/dev/null || die "cannot connect to $ssh_host over SSH"
+  ssh_run 'systemctl is-active --quiet docker' || die "docker daemon not ready"
+  echo "  ssh and docker ready; infrastructure will not be changed"
 else
-  echo "  creating ..."
-  ( cd "$REPO_DIR" && scw instance server create \
-      "name=$SERVER_NAME" \
-      image=debian_trixie \
-      type=DEV1-M \
-      "ip=$FLEXIBLE_IP_ID" \
-      dynamic-ip-required=false ipv6=true \
-      "cloud-init=@$CLOUD_INIT" )
+  # ------------------------------------------------------------- create server ---
+  log "Server '$SERVER_NAME' (IPv6-only, reserved flexible IP $FLEXIBLE_IP_ID)"
+  existing=$(scw instance server list "name=$SERVER_NAME" -o json 2>/dev/null || true)
+  if [[ "$existing" == *'"id"'* ]]; then
+    echo "  already exists — reusing (won't recreate)"
+  else
+    echo "  creating ..."
+    ( cd "$REPO_DIR" && scw instance server create \
+        "name=$SERVER_NAME" \
+        image=debian_trixie \
+        type=DEV1-M \
+        "ip=$FLEXIBLE_IP_ID" \
+        dynamic-ip-required=false ipv6=true \
+        "cloud-init=@$CLOUD_INIT" )
+  fi
+
+  # ---------------------------------------------- wait for ssh + cloud-init -----
+  log "Waiting for SSH at $ssh_host (up to ${WAIT_TIMEOUT}s)"
+  ssh-keygen -R "$SSH_TARGET" >/dev/null 2>&1 || true   # host key changes on recreate
+  deadline=$((SECONDS + WAIT_TIMEOUT))
+  until ssh_run true >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || die \
+      "SSH never came up (is the AAAA record the ::cc address? is IPv6 reachable?)"
+    sleep 5
+  done
+  echo "  ssh up"
+
+  log "Waiting for cloud-init (apt upgrade, docker, netplan)"
+  # `cloud-init status` exit codes: 0 = done, 2 = done with recoverable errors,
+  # 1 = unrecoverable error. Anything else (e.g. 255) means ssh/cloud-init was
+  # not reachable yet, so keep waiting.
+  deadline=$((SECONDS + WAIT_TIMEOUT))
+  while :; do
+    rc=0
+    ssh_run 'sudo cloud-init status --wait >/dev/null 2>&1' || rc=$?
+    case "$rc" in
+      0) echo "  cloud-init done"; break ;;
+      2) echo "  cloud-init done (recoverable errors — 'sudo cloud-init status --long' for details)"; break ;;
+      1) die "cloud-init failed (run 'sudo cloud-init status --long' on the host)" ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] || die "cloud-init did not finish (last exit code $rc)"
+    sleep 5
+  done
+  ssh_run 'systemctl is-active --quiet docker' || die "docker daemon not ready"
+  echo "  docker ready"
 fi
-
-# ---------------------------------------------- wait for ssh + cloud-init -----
-log "Waiting for SSH at $ssh_host (up to ${WAIT_TIMEOUT}s)"
-ssh-keygen -R "$SSH_TARGET" >/dev/null 2>&1 || true   # host key changes on recreate
-deadline=$((SECONDS + WAIT_TIMEOUT))
-until ssh_run true >/dev/null 2>&1; do
-  [ "$SECONDS" -lt "$deadline" ] || die \
-    "SSH never came up (is the AAAA record the ::cc address? is IPv6 reachable?)"
-  sleep 5
-done
-echo "  ssh up"
-
-log "Waiting for cloud-init (apt upgrade, docker, netplan)"
-# `cloud-init status` exit codes: 0 = done, 2 = done with recoverable errors,
-# 1 = unrecoverable error. Anything else (e.g. 255) means ssh/cloud-init was
-# not reachable yet, so keep waiting.
-deadline=$((SECONDS + WAIT_TIMEOUT))
-while :; do
-  rc=0
-  ssh_run 'sudo cloud-init status --wait >/dev/null 2>&1' || rc=$?
-  case "$rc" in
-    0) echo "  cloud-init done"; break ;;
-    2) echo "  cloud-init done (recoverable errors — 'sudo cloud-init status --long' for details)"; break ;;
-    1) die "cloud-init failed (run 'sudo cloud-init status --long' on the host)" ;;
-  esac
-  [ "$SECONDS" -lt "$deadline" ] || die "cloud-init did not finish (last exit code $rc)"
-  sleep 5
-done
-ssh_run 'systemctl is-active --quiet docker' || die "docker daemon not ready"
-echo "  docker ready"
 
 # --------------------------------------------------------------- ship files ---
 log "Copying OpenRouter key -> $ssh_host:/home/flo/.openrouter-key"
@@ -222,10 +245,15 @@ tar -C "$REPO_DIR" \
 echo "  repo synced"
 
 # --------------------------------------------------------------- provision ---
-log "Provisioning: compose + nginx + Let's Encrypt"
+if [ "$APP_ONLY" = "1" ]; then
+  log "Deploying application (infrastructure unchanged)"
+else
+  log "Provisioning: compose + nginx + Let's Encrypt"
+fi
 # Config is injected as a small header; the body is a quoted heredoc so nginx's
 # $variables and the remote shell's $variables are left for the remote bash.
 {
+  printf 'APP_ONLY=%q\n' "$APP_ONLY"
   printf 'DOMAIN=%q\n' "$DOMAIN"
   printf 'EMAIL=%q\n' "$LETSENCRYPT_EMAIL"
   printf 'REMOTE_DIR=%q\n' "$REMOTE_DIR"
@@ -327,6 +355,29 @@ if [ "$image_stamp" != "$SOURCE_STAMP" ]; then
   fi
 fi
 echo "   isidore running $running_image (built from $image_stamp)"
+
+report_success() {
+  echo "-- done"
+  echo "   isidore: https://$DOMAIN/"
+  echo "   admin token (also: docker compose $COMPOSE_FILES exec -T isidore cat /state/shared/admin-token):"
+  tok=""
+  for _ in $(seq 1 30); do
+    tok=$(docker compose $COMPOSE_FILES exec -T isidore cat /state/shared/admin-token 2>/dev/null) && break
+    sleep 2
+  done
+  if [ -n "$tok" ]; then
+    echo "   $tok"
+    echo "   open: https://$DOMAIN/?token=$tok"
+  else
+    echo "   (not ready yet — run the command above in $REMOTE_DIR)"
+  fi
+}
+
+if [ "$APP_ONLY" = "1" ]; then
+  echo "-- skipping nginx + Let's Encrypt (application-only deploy)"
+  report_success
+  exit 0
+fi
 
 echo "-- install nginx + certbot"
 sudo apt-get update -qq
@@ -441,20 +492,7 @@ sudo sed -i "s/__DOMAIN__/$DOMAIN/g" "$SITE"
 sudo nginx -t
 sudo systemctl reload nginx
 
-echo "-- done"
-echo "   isidore: https://$DOMAIN/"
-echo "   admin token (also: docker compose $COMPOSE_FILES exec -T isidore cat /state/shared/admin-token):"
-tok=""
-for _ in $(seq 1 30); do
-  tok=$(docker compose $COMPOSE_FILES exec -T isidore cat /state/shared/admin-token 2>/dev/null) && break
-  sleep 2
-done
-if [ -n "$tok" ]; then
-  echo "   $tok"
-  echo "   open: https://$DOMAIN/?token=$tok"
-else
-  echo "   (not ready yet — run the command above in $REMOTE_DIR)"
-fi
+report_success
 REMOTE
 } | ssh_run 'cat > /tmp/isidore-provision.sh && bash /tmp/isidore-provision.sh'
 

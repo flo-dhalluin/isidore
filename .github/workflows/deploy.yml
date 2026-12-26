@@ -1,0 +1,98 @@
+name: deploy
+
+# Manual only. Both jobs are guarded so dispatching this workflow from another
+# branch cannot build or deploy it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  images:
+    name: Build deployment images
+    if: ${{ github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/images.yml
+    permissions:
+      contents: read
+      packages: write
+
+  deploy:
+    name: Deploy main
+    if: ${{ github.ref == 'refs/heads/main' }}
+    needs: images
+    # The existing IPv6-only host still requires outbound IPv6 from the runner.
+    # Use a dedicated Linux self-hosted runner with the custom label "deploy".
+    runs-on: [self-hosted, linux, deploy]
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare credentials
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          OPENROUTER_KEY: ${{ secrets.OPENROUTER_KEY }}
+          ISIDORE_TOKEN: ${{ secrets.ISIDORE_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHATS: ${{ secrets.TELEGRAM_CHATS }}
+          TELEGRAM_WEBHOOK_URL: ${{ secrets.TELEGRAM_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          for name in DEPLOY_SSH_KEY OPENROUTER_KEY ISIDORE_TOKEN; do
+            if [ -z "${!name:-}" ]; then
+              printf 'error: required secret %s is empty\n' "$name" >&2
+              exit 1
+            fi
+          done
+          if [ -n "$TELEGRAM_CHATS" ] && [ -z "$TELEGRAM_TOKEN" ]; then
+            echo 'error: TELEGRAM_CHATS requires TELEGRAM_TOKEN' >&2
+            exit 1
+          fi
+          if [ -n "$TELEGRAM_WEBHOOK_URL" ] && [ -z "$TELEGRAM_TOKEN" ]; then
+            echo 'error: TELEGRAM_WEBHOOK_URL requires TELEGRAM_TOKEN' >&2
+            exit 1
+          fi
+
+          deploy_dir="$RUNNER_TEMP/isidore-deploy"
+          mkdir -p "$deploy_dir"
+          chmod 700 "$deploy_dir"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$deploy_dir/ssh-key"
+          printf '%s' "$OPENROUTER_KEY" > "$deploy_dir/openrouter-key"
+          printf '%s' "$TELEGRAM_TOKEN" > "$deploy_dir/telegram-token"
+          chmod 600 "$deploy_dir/ssh-key" "$deploy_dir/openrouter-key" "$deploy_dir/telegram-token"
+
+      - name: Select deployment images
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          {
+            echo "tag=sha-$(git rev-parse --short=7 HEAD)"
+            echo "registry=ghcr.io/${OWNER,,}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run app-only deploy/launch.sh
+        env:
+          APP_ONLY: "1"
+          SSH_KEY: ${{ runner.temp }}/isidore-deploy/ssh-key
+          OPENROUTER_KEY_FILE: ${{ runner.temp }}/isidore-deploy/openrouter-key
+          TELEGRAM_TOKEN_FILE: ${{ runner.temp }}/isidore-deploy/telegram-token
+          TELEGRAM_CHATS: ${{ secrets.TELEGRAM_CHATS }}
+          TELEGRAM_WEBHOOK_URL: ${{ secrets.TELEGRAM_WEBHOOK_URL }}
+          ISIDORE_TOKEN: ${{ secrets.ISIDORE_TOKEN }}
+          ISIDORE_IMAGE_REGISTRY: ${{ steps.image.outputs.registry }}
+          ISIDORE_IMAGE_TAG: ${{ steps.image.outputs.tag }}
+        run: ./deploy/launch.sh
+
+      - name: Remove temporary credentials
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP/isidore-deploy"
