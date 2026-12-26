@@ -116,6 +116,9 @@ test("serves the UI, API and runs a task end to end", async () => {
     assert.match(taskPage.body, /id="model-select"/);
     assert.match(taskPage.body, /<option value="" selected>Auto \/ inherit<\/option>/);
     assert.match(taskPage.body, /if \(model\) payload\.model = model;/);
+    // Auto-selected category badges include the model resolved for each turn.
+    assert.match(taskPage.body, /task\.category_source !== "user" && task\.effective_model/);
+    assert.match(taskPage.body, /t\.effective_model \|\| ""/);
     // The task page renders the download links for published artifacts.
     assert.match(taskPage.body, /artifactList/);
     // The task page renders uploaded image thumbnails and attach controls.

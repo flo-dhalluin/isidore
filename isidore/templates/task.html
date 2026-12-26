@@ -516,7 +516,7 @@ function turn(task) {
       <section class="ask">
         <div class="turn-head">
           <span class="who">you</span>
-          ${task.category ? `<span class="badge" title="${esc(task.category_source || "category")}">${esc(task.category)}${task.category_source ? ` · ${esc(task.category_source)}` : ""}</span>` : ""}
+          ${task.category ? `<span class="badge" title="${esc(task.category_source || "category")}">${esc(task.category)}${task.category_source ? ` · ${esc(task.category_source)}` : ""}${task.category_source !== "user" && task.effective_model ? ` · model: ${esc(task.effective_model)}` : ""}</span>` : ""}
         </div>
         <p class="prompt">${esc(task.prompt)}</p>
         ${uploadList(task)}
@@ -608,7 +608,7 @@ function render(data) {
     : "answers keep this conversation's workspace and session · Ctrl+Enter to send";
   // Re-render only when something changed, so reading/scrolling is not disturbed.
   const sig = data.turns.map((t) => [t.id, t.status, t.output.length, t.error || "",
-    t.category || "", t.category_source || "",
+    t.category || "", t.category_source || "", t.effective_model || "",
     (t.tool_calls || []).map((c) => c.name + c.status).join(","),
     (t.artifacts || []).map((a) => a.id).join(","),
     (t.uploads || []).map((u) => u.id).join(",")].join(":")).join("|");

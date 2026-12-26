@@ -2150,6 +2150,8 @@ test("classifier dispatch applies history, hysteresis and threshold switching ac
     await waitDone(store, first.id);
     assert.equal(first.category, "question");
     assert.equal(first.category_source, "classifier");
+    assert.equal(first.model, null, "automatic model selection must not become an explicit override");
+    assert.equal(first.effective_model, MODEL_WHITELIST[0]);
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0].history, []);
     assert.equal(calls[0].currentCategory, null);
@@ -2160,6 +2162,7 @@ test("classifier dispatch applies history, hysteresis and threshold switching ac
     assert.equal(first.category, "question");
     assert.equal(second.category, "question", "low-confidence switch must be rejected by hysteresis");
     assert.equal(second.category_source, "classifier");
+    assert.equal(second.effective_model, MODEL_WHITELIST[0]);
     assert.equal(calls.length, 2);
     assert.equal(calls[1].currentCategory, "question");
     assert.ok(calls[1].history.some((turn) => turn.prompt === "What is the capital of France?"));
@@ -2169,6 +2172,7 @@ test("classifier dispatch applies history, hysteresis and threshold switching ac
     await waitDone(store, third.id);
     assert.equal(third.category, "basic-agentic");
     assert.equal(third.category_source, "classifier");
+    assert.equal(third.effective_model, MODEL_WHITELIST[1]);
     assert.equal(calls.length, 3);
     assert.equal(calls[2].currentCategory, "question");
     await runner.close();
