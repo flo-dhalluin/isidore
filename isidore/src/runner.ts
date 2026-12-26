@@ -353,14 +353,12 @@ function textOf(content: unknown): string {
     .join("");
 }
 
-function short(value: unknown): string {
-  let text: string;
+function stringifyArgs(value: unknown): string {
   try {
-    text = JSON.stringify(value);
+    return JSON.stringify(value) ?? String(value ?? "");
   } catch {
-    text = String(value);
+    return String(value);
   }
-  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
 /** Extract streamed assistant text from a JSON-mode record. */
@@ -1490,7 +1488,7 @@ export class Runner {
           task.tool_calls.push({
             id: String(record.toolCallId ?? ""),
             name: String(record.toolName ?? "tool"),
-            args: short(record.args),
+            args: stringifyArgs(record.args),
             status: "running",
           });
           persist(true);

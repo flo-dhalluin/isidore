@@ -10,7 +10,7 @@ export type Status = "queued" | "running" | "succeeded" | "failed" | "cancelled"
 export interface ToolCall {
   id: string;
   name: string;
-  /** Short JSON of the call arguments, truncated for display. */
+  /** JSON of the call arguments, formatted for display by the task UI. */
   args: string;
   status: "running" | "ok" | "error";
   duration_ms?: number;
