@@ -327,7 +327,8 @@ async function uploadPendingFiles() {
 
 /** Use the server's model whitelist as a dropdown; keep free text when unset. */
 function setupOptionalExtensions(info) {
-  const defs = Array.isArray(info.optional_extensions) ? info.optional_extensions : [];
+  const defs = (Array.isArray(info.optional_extensions) ? info.optional_extensions : [])
+    .filter((ext) => ext.name !== "browser_extension" || Boolean(info.browser_handoff_enabled));
   const el = $("ext-options");
   if (!defs.length) {
     el.hidden = true;
@@ -542,6 +543,23 @@ function approvalCard(a) {
   // marker is not optional (see docs/briefs/tool-plan.md section 2.2.3).
   const untrusted = a.summary_source === "agent"
     ? `<p class="untrusted">⚠️ description provided by the agent — not verified by isidore</p>` : "";
+  if (a && a.kind === "browser_handoff") {
+    const rootTaskId = a.root_id || a.task_id || "";
+    const instructions = a.handoff && a.handoff.instructions
+      ? `<p class="handoff-instructions">${esc(a.handoff.instructions)}</p>` : "";
+    return `<article class="approval handoff-card" data-approval="${esc(a.id)}">
+      <header><span class="who">approval required</span> <span class="badge handoff-badge">Browser handoff required</span>
+        <a class="handoff-link" href="/tasks/${encodeURIComponent(rootTaskId)}">Open task</a>
+        <span class="id">${esc(a.id)}</span></header>
+      ${untrusted}
+      <p class="approval-summary">${esc(a.summary)}</p>
+      ${instructions}
+      <div class="actions">
+        <button data-approve="${esc(a.id)}">Done — return control</button>
+        <button class="danger" data-deny="${esc(a.id)}">Cancel handoff</button>
+      </div>
+    </article>`;
+  }
   const tool = esc(a.tool_name || "tool") +
     (a.tool_version === null || a.tool_version === undefined ? "" : " v" + esc(a.tool_version));
   return `<article class="approval" data-approval="${esc(a.id)}">

@@ -30,7 +30,9 @@ RUN if ! command -v node >/dev/null 2>&1 && command -v nodejs >/dev/null 2>&1; t
     fi \
     && node --version
 
-RUN useradd --create-home --uid 1000 --shell /bin/bash ubuntu
+RUN useradd --create-home --uid 1000 --shell /bin/bash ubuntu \
+    && mkdir -p /shared \
+    && chown ubuntu:ubuntu /shared
 
 WORKDIR /opt/browser-ext
 

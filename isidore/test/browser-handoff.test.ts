@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -155,6 +155,11 @@ async function startUpstream(): Promise<UpstreamState> {
         res.end("<html>noVNC</html>");
         return;
       }
+      if (url.pathname.endsWith(".js")) {
+        res.writeHead(200, { "content-type": "application/javascript" });
+        res.end("console.log('novnc');");
+        return;
+      }
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("not found");
       return;
@@ -247,7 +252,13 @@ interface Harness {
   cleanup: () => Promise<void>;
 }
 
-async function makeHarness(): Promise<Harness> {
+interface HarnessOptions {
+  controlSecret?: string;
+  controlSecretFile?: string | null;
+  isExtensionEnabledForTask?: (taskId: string, rootId: string) => boolean;
+}
+
+async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "isidore-browser-handoff-"));
   const stateDir = join(dir, "state");
   const tasksDir = join(dir, "tasks");
@@ -257,6 +268,7 @@ async function makeHarness(): Promise<Harness> {
   const approvals = new ApprovalStore(stateDir);
   const tokens = new TokenRegistry();
   const store = new TaskStore(tasksDir, 10_000);
+  const controlSecret = options.controlSecret ?? CONTROL_SECRET;
 
   let manager!: BrowserHandoffManager;
   const liveViewTokens = new LiveViewTokenRegistry({
@@ -268,14 +280,18 @@ async function makeHarness(): Promise<Harness> {
     liveViewTokens,
     tokens,
     adminToken: ADMIN,
-    controlSecret: CONTROL_SECRET,
+    controlSecret,
+    ...(options.controlSecretFile !== undefined ? { controlSecretFile: options.controlSecretFile } : {}),
+    ...(options.isExtensionEnabledForTask
+      ? { isExtensionEnabledForTask: options.isExtensionEnabledForTask }
+      : {}),
     getUpstreamUrl: () => `http://127.0.0.1:${upstream.port}`,
     store,
     onApprovalCreated: (approval) => created.push(approval),
     audit: (entry) => audit.push(entry),
   });
 
-  const app = Fastify();
+  const app = Fastify({ routerOptions: { maxParamLength: 2048 } });
   registerApprovalsApi(app, { approvals, tokens, adminToken: ADMIN });
   registerBrowserHandoffRoutes(app, {
     manager,
@@ -284,7 +300,8 @@ async function makeHarness(): Promise<Harness> {
     adminToken: ADMIN,
     liveViewTokens,
     getUpstreamUrl: () => `http://127.0.0.1:${upstream.port}`,
-    controlSecret: CONTROL_SECRET,
+    controlSecret,
+    ...(options.controlSecretFile !== undefined ? { controlSecretFile: options.controlSecretFile } : {}),
     store,
     onApprovalCreated: (approval) => created.push(approval),
     audit: (entry) => audit.push(entry),
@@ -1063,5 +1080,177 @@ test("novnc proxy blocks traversal and upstream redirects", async () => {
     );
   } finally {
     await h.cleanup();
+  }
+});
+
+test("viewer page embeds noVNC with view/control mode and never leaks rejected tokens", async () => {
+  const h = await makeHarness();
+  try {
+    const { task, token } = addTask(h);
+    const viewerUrl = `${h.baseUrl}/api/tasks/${task.id}/browser/viewer`;
+
+    const unauth = await fetch(`${viewerUrl}?token=leak-me-not`);
+    assert.equal(unauth.status, 401);
+    assert.ok(!(await unauth.text()).includes("leak-me-not"));
+
+    const bad = await fetch(`${viewerUrl}?token=also-do-not-leak`);
+    assert.equal(bad.status, 401);
+    assert.ok(!(await bad.text()).includes("also-do-not-leak"));
+
+    const view = h.liveViewTokens.issue({ taskId: task.id, rootId: rootId(task), mode: "view" });
+    const viewRes = await fetch(`${viewerUrl}?token=${encodeURIComponent(view.token)}`);
+    assert.equal(viewRes.status, 200);
+    assert.match(String(viewRes.headers.get("content-type")), /text\/html/);
+    const viewHtml = await viewRes.text();
+    assert.match(viewHtml, /novnc\/vnc\.html/);
+    assert.match(viewHtml, /view_only=true/);
+    const viewWsPath = `api/tasks/${task.id}/browser/vnc/ws?token=${view.token}`;
+    assert.ok(viewHtml.includes(encodeURIComponent(viewWsPath)));
+    assert.ok(viewHtml.includes(`./lv/${encodeURIComponent(view.token)}/novnc/vnc.html`));
+    assert.equal(viewRes.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(viewRes.headers.get("x-content-type-options"), "nosniff");
+    assert.match(viewRes.headers.get("content-security-policy") ?? "", /frame-src 'self'/);
+    assert.match(viewHtml, /sandbox="allow-scripts allow-same-origin"/);
+
+    const adminView = await fetch(viewerUrl, { headers: { authorization: `Bearer ${ADMIN}` } });
+    assert.equal(adminView.status, 200);
+    assert.match(await adminView.text(), /view_only=true/);
+
+    // Start a real handoff: control token viewer is interactive; ending it revokes access.
+    const handoffPromise = mcpPost(h.baseUrl, token, rpc("tools/call", {
+      name: "browser_handoff",
+      arguments: { reason: "Take over" },
+    }, 90));
+    await waitFor(() =>
+      h.approvals.list({ status: "pending" }).find((item) => item.tool_name === "browser_handoff"),
+    );
+    const control = h.liveViewTokens.issue({ taskId: task.id, rootId: rootId(task), mode: "control" });
+    const controlRes = await fetch(`${viewerUrl}?token=${encodeURIComponent(control.token)}`);
+    assert.equal(controlRes.status, 200);
+    const controlHtml = await controlRes.text();
+    assert.match(controlHtml, /view_only=false/);
+    assert.ok(controlHtml.includes(encodeURIComponent(`api/tasks/${task.id}/browser/vnc/ws?token=${control.token}`)));
+
+    const adminControlRes = await fetch(viewerUrl, { headers: { authorization: `Bearer ${ADMIN}` } });
+    assert.equal(adminControlRes.status, 200);
+    assert.match(await adminControlRes.text(), /view_only=false/);
+
+    await fetch(`${h.baseUrl}/api/tasks/${task.id}/browser/handoff/done`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" },
+      body: JSON.stringify({ completed: true }),
+    });
+    await handoffPromise;
+    const stale = await fetch(`${viewerUrl}?token=${encodeURIComponent(control.token)}`);
+    assert.ok(stale.status === 401 || stale.status === 403, `got ${stale.status}`);
+    assert.ok(!(await stale.text()).includes(control.token));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("token-in-path noVNC assets load with only a live-view token and enforce static safety", async () => {
+  const h = await makeHarness();
+  try {
+    const { task } = addTask(h);
+    const view = h.liveViewTokens.issue({ taskId: task.id, rootId: rootId(task), mode: "view" }).token;
+    const url = `${h.baseUrl}/api/tasks/${task.id}/browser/lv/${encodeURIComponent(view)}/novnc/app/ui.js`;
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    assert.match(String(res.headers.get("content-type")), /javascript/);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'self'/);
+    assert.match(await res.text(), /novnc/);
+
+    // Invalid tokens are 401, unsafe extensions are 403 and never reach upstream.
+    const bad = await fetch(`${h.baseUrl}/api/tasks/${task.id}/browser/lv/not-a-token/novnc/app/ui.js`);
+    assert.equal(bad.status, 401);
+    const before = h.upstream.novncRequests.length;
+    const unsafe = await fetch(
+      `${h.baseUrl}/api/tasks/${task.id}/browser/lv/${encodeURIComponent(view)}/novnc/secret.sh`,
+    );
+    assert.equal(unsafe.status, 403);
+    assert.equal(h.upstream.novncRequests.length, before);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("inactive control tokens return 403 on lv and query noVNC routes", async () => {
+  const h = await makeHarness();
+  try {
+    const { task } = addTask(h);
+    h.manager.activeHandoffs.set(task.id, {
+      approvalId: "handoff_test",
+      taskId: task.id,
+      rootId: rootId(task),
+      startedAtMs: Date.now(),
+      reason: "test",
+    });
+    const control = h.liveViewTokens.issue({
+      taskId: task.id,
+      rootId: rootId(task),
+      mode: "control",
+    }).token;
+    h.manager.activeHandoffs.delete(task.id);
+
+    const lv = await fetch(
+      `${h.baseUrl}/api/tasks/${task.id}/browser/lv/${encodeURIComponent(control)}/novnc/app/ui.js`,
+    );
+    assert.equal(lv.status, 403);
+    const query = await fetch(
+      `${h.baseUrl}/api/tasks/${task.id}/browser/novnc/vnc.html?token=${encodeURIComponent(control)}`,
+    );
+    assert.equal(query.status, 403);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("/mcp/browser rejects task callers when browser_extension is disabled for the task", async () => {
+  const enabled = new Set<string>();
+  const h = await makeHarness({
+    isExtensionEnabledForTask: (taskId) => enabled.has(taskId),
+  });
+  try {
+    const { task, token } = addTask(h);
+    const blocked = await mcpPost(h.baseUrl, token, rpc("tools/list", {}, 100));
+    assert.equal(blocked.status, 403);
+    assert.equal(h.upstream.mcpRequests.length, 0);
+
+    enabled.add(task.id);
+    const allowed = await mcpPost(h.baseUrl, token, rpc("tools/list", {}, 101));
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.json.result.tools[0].name, "browser_snapshot");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("controlSecretFile is read dynamically for control and MCP requests", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-control-secret-"));
+  const secretFile = join(dir, "control-secret");
+  writeFileSync(secretFile, "first-secret\n");
+  const h = await makeHarness({ controlSecret: "", controlSecretFile: secretFile });
+  try {
+    const { task, token } = addTask(h);
+    const first = await mcpPost(h.baseUrl, token, rpc("tools/list", {}, 110));
+    assert.equal(first.status, 200);
+    assert.equal(h.upstream.mcpRequests.at(-1)!.headers["x-browser-control-secret"], "first-secret");
+
+    writeFileSync(secretFile, "second-secret\n");
+    const second = await mcpPost(h.baseUrl, token, rpc("tools/list", {}, 111));
+    assert.equal(second.status, 200);
+    assert.equal(h.upstream.mcpRequests.at(-1)!.headers["x-browser-control-secret"], "second-secret");
+
+    const status = await fetch(`${h.baseUrl}/api/tasks/${task.id}/browser/status`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    });
+    assert.equal(status.status, 200);
+    assert.equal(h.upstream.controlCalls.at(-1)!.headers["x-browser-control-secret"], "second-secret");
+  } finally {
+    await h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

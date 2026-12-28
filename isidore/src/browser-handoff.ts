@@ -16,6 +16,7 @@
  * straight through, preserving `Mcp-Session-Id` so the browser front-end keeps
  * one agent identity per task.
  */
+import { readFileSync } from "node:fs";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   MAX_DETAILS_LENGTH,
@@ -64,6 +65,8 @@ export interface BrowserHandoffManagerOptions {
   tokens?: TokenRegistry;
   adminToken?: string;
   controlSecret?: string;
+  controlSecretFile?: string | null;
+  isExtensionEnabledForTask?: (taskId: string, rootId: string) => boolean;
   getUpstreamUrl?: (taskId: string) => string | null;
   getUpstreamBase?: (taskId: string) => string | null;
   getUpstreamBaseUrl?: (taskId: string) => string | null;
@@ -202,6 +205,7 @@ export class BrowserHandoffManager {
   readonly tokens?: TokenRegistry;
   readonly adminToken?: string;
   readonly controlSecret: string;
+  readonly controlSecretFile: string | null;
   readonly store?: TaskStore;
 
   private readonly pendingHandoffs = new Set<string>();
@@ -215,12 +219,30 @@ export class BrowserHandoffManager {
     this.tokens = options.tokens;
     this.adminToken = options.adminToken;
     this.controlSecret = options.controlSecret ?? "";
+    this.controlSecretFile = options.controlSecretFile ?? null;
     this.store = options.store;
     this.now = options.now ?? Date.now;
     const injectedFetch = options.fetch;
     this.fetchFn = injectedFetch
       ? (input, init) => injectedFetch(input, init)
       : (input, init) => fetch(input, init);
+  }
+
+  /**
+   * Resolve the control secret per request: the explicit env/setting wins,
+   * otherwise the shared file is read dynamically so isidore may start before
+   * browser-extension generates it (compose shared volume, like scheduler-auth).
+   */
+  resolveControlSecret(): string {
+    if (this.controlSecret) return this.controlSecret;
+    if (this.controlSecretFile) {
+      try {
+        return readFileSync(this.controlSecretFile, "utf8").trim();
+      } catch {
+        return "";
+      }
+    }
+    return "";
   }
 
   isHandoffActive(taskId: string): boolean {
@@ -353,7 +375,7 @@ export class BrowserHandoffManager {
     if (!base) throw new Error("browser upstream unavailable");
     const method = init.method ?? (init.json === undefined ? "GET" : "POST");
     const headers: Record<string, string> = {
-      "X-Browser-Control-Secret": this.controlSecret,
+      "X-Browser-Control-Secret": this.resolveControlSecret(),
     };
     let body: string | undefined;
     if (init.json !== undefined) {
@@ -385,7 +407,7 @@ export class BrowserHandoffManager {
     const headers: Record<string, string> = {
       "X-Isidore-Task-Id": taskId,
       "X-Isidore-Root-Id": rootIdValue,
-      "X-Browser-Control-Secret": this.controlSecret,
+      "X-Browser-Control-Secret": this.resolveControlSecret(),
     };
     const session = headerFirst(request.headers["mcp-session-id"]);
     if (session) headers["Mcp-Session-Id"] = session;
@@ -467,6 +489,13 @@ export class BrowserHandoffManager {
 
     const context = this.resolveTaskContext(request, auth);
     if (!context) return deny(reply);
+    if (
+      auth.kind === "task" &&
+      this.options.isExtensionEnabledForTask &&
+      !this.options.isExtensionEnabledForTask(context.taskId, context.rootId)
+    ) {
+      return reply.code(403).send({ error: "browser extension is not enabled for this task" });
+    }
     const base = this.getUpstreamBase(context.taskId);
     if (!base) {
       if (method === "DELETE") return reply.code(503).send({ error: "browser upstream unavailable" });
@@ -1114,31 +1143,154 @@ export function registerBrowserHandoffRoutes(
     }
   });
 
-  // --- GET /api/tasks/:taskId/browser/novnc/* ------------------------------
-  const novncHandler = async (request: FastifyRequest, reply: FastifyReply): Promise<unknown> => {
-    const { taskId: rawTaskId } = request.params as { taskId: string };
-    const adminAuth =
-      tokens && adminToken ? resolveAuth(request, adminToken, tokens) : null;
-    const isAdmin = adminAuth?.kind === "admin";
+  // --- GET /api/tasks/:taskId/browser/viewer -------------------------------
+  // Self-contained noVNC wrapper authenticated by a live-view ?token= or
+  // admin auth. Never echoes an invalid/rejected token back in the body.
+  app.get("/api/tasks/:taskId/browser/viewer", async (request, reply) => {
     const query = request.query as { token?: unknown };
-    const hasQueryToken = typeof query.token === "string" && query.token.length > 0;
-    // Authenticate before decoding the path so malformed task ids never throw
-    // URIError ahead of the auth check. A query token is verified below once
-    // the task id is decoded.
-    if (!isAdmin && !(liveViewTokens && hasQueryToken)) return deny(reply);
+    const queryToken = typeof query.token === "string" && query.token.length > 0 ? query.token : null;
+    const adminAuth = tokens && adminToken ? resolveAuth(request, adminToken, tokens) : null;
+    const isAdmin = adminAuth?.kind === "admin";
+    // Authenticate before decoding the task id so malformed ids never throw
+    // ahead of auth and an unauthenticated request cannot echo its token.
+    if (!isAdmin && (!liveViewTokens || !queryToken)) return deny(reply);
 
     let taskId: string;
     try {
-      taskId = decodeURIComponent(rawTaskId);
+      taskId = decodeURIComponent((request.params as { taskId: string }).taskId);
     } catch {
       return reply.code(400).send({ error: "invalid task id" });
     }
-    if (!isAdmin && liveViewTokens) {
-      const payload = liveViewTokens.verify(query.token as string, taskId);
+
+    let mode: "view" | "control";
+    let token: string | null = null;
+    if (isAdmin) {
+      const active = manager.isHandoffActive(taskId);
+      mode = active ? "control" : "view";
+      if (!liveViewTokens) return reply.code(503).send({ error: "live view tokens unavailable" });
+      const task = store?.get(taskId);
+      token = liveViewTokens.issue({
+        taskId,
+        rootId: task ? rootId(task) : taskId,
+        mode,
+      }).token;
+    } else {
+      const payload = liveViewTokens!.verify(queryToken!, taskId, { skipHandoffCheck: true });
       if (!payload) return deny(reply);
+      if (payload.mode === "control" && !manager.isHandoffActive(taskId)) {
+        return reply.code(403).send({ error: "forbidden" });
+      }
+      mode = payload.mode;
+      token = queryToken!;
     }
 
-    const rawRel = ((request.params as Record<string, string | undefined>)["*"] ?? "").replace(/^\/+/, "");
+    const viewOnly = mode === "view";
+    const encodedTask = encodeURIComponent(taskId);
+    const wsPath = `api/tasks/${encodedTask}/browser/vnc/ws?token=${encodeURIComponent(token ?? "")}`;
+    const viewerSrc = `./lv/${encodeURIComponent(token ?? "")}/novnc/vnc.html?autoconnect=1&resize=scale&view_only=${viewOnly ? "true" : "false"}&path=${encodeURIComponent(wsPath)}`;
+    const escapeAttr = (value: string): string =>
+      value
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>isidore · browser live view</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 13px ui-monospace, monospace; }
+  #novnc-frame { border: 0; width: 100%; height: 100%; display: block; }
+</style>
+</head>
+<body>
+<iframe id="novnc-frame" title="Browser live view" sandbox="allow-scripts allow-same-origin" allow="clipboard-read; clipboard-write" src="${escapeAttr(viewerSrc)}"></iframe>
+</body>
+</html>`;
+    return reply
+      .type("text/html; charset=utf-8")
+      .header("cache-control", "no-store")
+      .header("Referrer-Policy", "no-referrer")
+      .header("X-Content-Type-Options", "nosniff")
+      .header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'")
+      .send(html);
+  });
+
+  // --- GET /api/tasks/:taskId/browser/novnc/* ------------------------------
+  const NOVNC_CSP =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:";
+  const NOVNC_SAFE_EXTENSIONS = new Set([
+    ".html", ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".woff", ".woff2", ".json", ".ico",
+  ]);
+  const hasSafeNovncExtension = (rel: string): boolean => {
+    const lower = rel.toLowerCase();
+    const slash = lower.lastIndexOf("/");
+    const name = slash === -1 ? lower : lower.slice(slash + 1);
+    const dot = name.lastIndexOf(".");
+    return dot !== -1 && NOVNC_SAFE_EXTENSIONS.has(name.slice(dot));
+  };
+  const applyNovncSecurityHeaders = (reply: FastifyReply): void => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Content-Security-Policy", NOVNC_CSP);
+  };
+
+  const novncHandler = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    mode: "admin-or-query" | "live-token",
+  ): Promise<unknown> => {
+    const { taskId: rawTaskId } = request.params as { taskId: string };
+    const rawParams = request.params as Record<string, string | undefined>;
+    let taskId: string | null = null;
+
+    const decodeTaskId = (): string | null => {
+      try {
+        return decodeURIComponent(rawTaskId);
+      } catch {
+        reply.code(400).send({ error: "invalid task id" });
+        return null;
+      }
+    };
+
+    if (mode === "live-token") {
+      taskId = decodeTaskId();
+      if (taskId === null) return;
+      let liveToken: string;
+      try {
+        liveToken = decodeURIComponent(rawParams.liveToken ?? "");
+      } catch {
+        return reply.code(400).send({ error: "invalid token" });
+      }
+      if (!liveViewTokens) return deny(reply);
+      const payload = liveViewTokens.verify(liveToken, taskId, { skipHandoffCheck: true });
+      if (!payload) return deny(reply);
+      if (payload.mode === "control" && !manager.isHandoffActive(taskId)) {
+        return reply.code(403).send({ error: "forbidden" });
+      }
+    } else {
+      const adminAuth = tokens && adminToken ? resolveAuth(request, adminToken, tokens) : null;
+      const isAdmin = adminAuth?.kind === "admin";
+      const query = request.query as { token?: unknown };
+      const hasQueryToken = typeof query.token === "string" && query.token.length > 0;
+      // Authenticate before decoding the path so malformed task ids never throw
+      // URIError ahead of the auth check. A query token is verified below once
+      // the task id is decoded.
+      if (!isAdmin && !(liveViewTokens && hasQueryToken)) return deny(reply);
+      taskId = decodeTaskId();
+      if (taskId === null) return;
+      if (!isAdmin && liveViewTokens) {
+        const payload = liveViewTokens.verify(query.token as string, taskId, { skipHandoffCheck: true });
+        if (!payload) return deny(reply);
+        if (payload.mode === "control" && !manager.isHandoffActive(taskId)) {
+          return reply.code(403).send({ error: "forbidden" });
+        }
+      }
+    }
+
+    const rawRel = (rawParams["*"] ?? "").replace(/^\/+/, "");
     let decodedRel = rawRel;
     try {
       decodedRel = decodeURIComponent(rawRel);
@@ -1165,11 +1317,15 @@ export function registerBrowserHandoffRoutes(
         candidate = next;
       }
     }
+    if (mode === "live-token" && !hasSafeNovncExtension(decodedRel)) {
+      return reply.code(403).send({ error: "forbidden asset" });
+    }
+    applyNovncSecurityHeaders(reply);
     const safeRel = decodedRel
       .split("/")
       .map((segment) => encodeURIComponent(segment))
       .join("/");
-    const base = manager.getUpstreamBase(taskId);
+    const base = manager.getUpstreamBase(taskId!);
     if (!base) return reply.code(503).send({ error: "browser upstream unavailable" });
     const target = `${base}/novnc/${safeRel}`;
     try {
@@ -1202,8 +1358,15 @@ export function registerBrowserHandoffRoutes(
         .send({ error: error instanceof Error ? error.message : "browser upstream unreachable" });
     }
   };
-  app.get("/api/tasks/:taskId/browser/novnc", novncHandler);
-  app.get("/api/tasks/:taskId/browser/novnc/*", novncHandler);
+  app.get("/api/tasks/:taskId/browser/novnc", (request, reply) =>
+    novncHandler(request, reply, "admin-or-query"),
+  );
+  app.get("/api/tasks/:taskId/browser/novnc/*", (request, reply) =>
+    novncHandler(request, reply, "admin-or-query"),
+  );
+  app.get("/api/tasks/:taskId/browser/lv/:liveToken/novnc/*", (request, reply) =>
+    novncHandler(request, reply, "live-token"),
+  );
 
   return manager;
 }

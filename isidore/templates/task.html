@@ -113,6 +113,23 @@
   .ext-opt { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid var(--line);
              padding: .25rem .5rem; font-size: .78rem; color: var(--muted); cursor: pointer; }
   .ext-opt input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
+  /* Live browser watch / handoff UI */
+  .approval.handoff-card { border-color: var(--accent); border-left-color: var(--accent);
+                           background: rgba(127,127,127,.08); }
+  .mode-badge { display: inline-block; border: 1px solid var(--line); padding: .1rem .4rem;
+                font-size: .7rem; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+  .handoff-iframe { width: 100%; height: 360px; margin-top: .6rem; border: 1px solid var(--line);
+                    background: #111; display: block; }
+  .handoff-instructions { margin: .5rem 0 0; padding: .45rem .55rem; border-left: 3px solid var(--line);
+                          white-space: pre-wrap; word-break: break-word; background: rgba(127,127,127,.06); }
+  #browser-watch-panel { border-bottom: 1px solid var(--line); padding: .6rem 1rem;
+                         background: rgba(127,127,127,.05); }
+  #browser-watch-panel[hidden] { display: none; }
+  .watch-head { max-width: 860px; margin: 0 auto; display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+  .watch-head .spacer { flex: 1; }
+  #browser-watch-iframe { width: 100%; max-width: 860px; height: min(60dvh, 560px); margin: .6rem auto 0;
+                          border: 1px solid var(--line); background: #111; display: block; }
+  #browser-watch-iframe[hidden] { display: none; }
 {% endblock %}
 {% block body %}
 <header class="bar">
@@ -122,11 +139,23 @@
   <span class="id" id="root"></span>
   <span class="badge" id="conversation-cost" title="Conversation token and cost usage"></span>
   <span class="status" id="status"></span>
+  <button class="ghost" id="browser-live-btn" hidden title="Watch or take over the live browser">Live browser</button>
   <a class="button ghost" id="transcript" hidden download title="Download the complete raw Pi JSONL transcript, including tool arguments/replies and subagents">raw transcript</a>
   <button class="ghost" id="stop" hidden title="Interrupt the agent gracefully — partial output and session are kept">stop</button>
   <button class="ghost" id="cancel" hidden title="Force-kill the worker and its whole process tree">cancel</button>
   <button class="danger" id="delete" hidden>delete</button>
 </header>
+
+<section id="browser-watch-panel" hidden>
+  <div class="watch-head">
+    <span class="who">live browser</span>
+    <span id="browser-mode-badge" class="mode-badge">AGENT</span>
+    <span class="spacer"></span>
+    <button type="button" class="ghost" id="browser-mode-toggle">Watch</button>
+    <button type="button" class="ghost" id="browser-resume-agent" hidden>Resume agent</button>
+  </div>
+  <iframe id="browser-watch-iframe" title="Live browser view" hidden></iframe>
+</section>
 
 <main><div class="inner">
   <div id="turns"><p class="empty">Loading…</p></div>
@@ -172,6 +201,11 @@ async function api(path, opts) {
 }
 
 let lastSig = null;
+let lastApprovalsSig = null;
+let browserHandoffEnabled = false;
+let activeTurnTaskId = ROOT;
+let watchTokenIssuedAt = 0;
+let watchTokenExpiresAt = 0;
 let lastTurns = 0;
 let modelPicker = null;
 let modelInfoLoaded = false;
@@ -419,12 +453,15 @@ async function toggleConversationExtension(name, enabled) {
 
 function renderExtensionOptions(extensions) {
   const el = $("ext-options");
-  if (!extensions.length) {
+  const visible = browserHandoffEnabled
+    ? extensions
+    : extensions.filter((ext) => ext.name !== "browser_extension");
+  if (!visible.length) {
     el.hidden = true;
     el.innerHTML = "";
     return;
   }
-  el.innerHTML = extensions.map((ext) => `
+  el.innerHTML = visible.map((ext) => `
     <label class="ext-opt" title="${esc(ext.description || "")}">
       <input type="checkbox" data-ext-name="${esc(ext.name)}"${ext.enabled ? " checked" : ""}>
       ${esc(ext.title || ext.name)}
@@ -587,6 +624,22 @@ function turn(task) {
 }
 
 function approvalCard(a) {
+  if (a && a.kind === "browser_handoff") {
+    const instructions = a.handoff && a.handoff.instructions
+      ? `<p class="handoff-instructions">${esc(a.handoff.instructions)}</p>` : "";
+    return `<article class="approval handoff-card" data-approval="${esc(a.id)}">
+      <header><span class="who">browser handoff</span> <span class="mode-badge">HANDOFF · interactive</span>
+        <span class="id">${esc(a.id)}</span></header>
+      <p class="untrusted">⚠️ description provided by the agent — not verified by isidore</p>
+      <p class="approval-summary">${esc(a.summary)}</p>
+      ${instructions}
+      <iframe class="handoff-iframe" data-handoff-task="${esc(a.task_id)}" data-handoff-id="${esc(a.id)}" title="Browser handoff live view"></iframe>
+      <div class="actions">
+        <button data-approve="${esc(a.id)}">Done — return control</button>
+        <button class="danger" data-deny="${esc(a.id)}">Cancel handoff</button>
+      </div>
+    </article>`;
+  }
   const args = a.args && Object.keys(a.args).length
     ? `<pre class="approval-args">${esc(JSON.stringify(a.args, null, 2))}</pre>` : "";
   // Agent-authored summaries are untrusted prose gating a real action; the
@@ -609,6 +662,11 @@ function approvalCard(a) {
 }
 
 function renderApprovals(list) {
+  const pendingHandoff = list.find((a) => a && a.kind === "browser_handoff" && a.task_id);
+  if (pendingHandoff && pendingHandoff.task_id) activeTurnTaskId = pendingHandoff.task_id;
+  const sig = list.map((a) => `${a && a.id}:${a && a.status !== undefined ? a.status : "pending"}`).join("|");
+  if (typeof lastApprovalsSig !== "undefined" && sig === lastApprovalsSig) return;
+  lastApprovalsSig = sig;
   $("approvals").innerHTML = list.map(approvalCard).join("");
   document.querySelectorAll("[data-approve]").forEach((b) => {
     b.onclick = async () => {
@@ -626,6 +684,108 @@ function renderApprovals(list) {
       refreshApprovals();
     };
   });
+  if (typeof document !== "undefined" && typeof fetch === "function") {
+    document.querySelectorAll("iframe.handoff-iframe").forEach((frame) => {
+      const taskId = frame.dataset && frame.dataset.handoffTask;
+      if (!taskId) return;
+      const headers = {"Content-Type": "application/json"};
+      if (typeof TOKEN !== "undefined" && TOKEN) headers["Authorization"] = "Bearer " + TOKEN;
+      fetch("/api/tasks/" + encodeURIComponent(taskId) + "/browser/live-view-token", {
+        method: "POST", headers, body: JSON.stringify({mode: "control"})
+      }).then((res) => {
+        if (!res.ok) throw new Error("live view token request failed");
+        return res.json();
+      }).then((data) => {
+        if (!data || !data.token) return;
+        frame.src = "/api/tasks/" + encodeURIComponent(taskId) + "/browser/viewer?token=" + encodeURIComponent(data.token);
+      }).catch((err) => {
+        const card = typeof frame.closest === "function" ? frame.closest(".handoff-card") : null;
+        if (!card) return;
+        const message = "Live view unavailable: " + (err && err.message ? err.message : String(err));
+        let errorEl = typeof card.querySelector === "function" ? card.querySelector(".handoff-error") : null;
+        if (!errorEl && typeof document.createElement === "function") {
+          errorEl = document.createElement("p");
+          errorEl.className = "err handoff-error";
+          if (typeof card.appendChild === "function") card.appendChild(errorEl);
+        }
+        if (errorEl) errorEl.textContent = message;
+      });
+    });
+  }
+}
+
+function updateBrowserWatch(status) {
+  const badge = $("browser-mode-badge");
+  const mode = status && status.mode ? String(status.mode) : "agent";
+  let label = "AGENT";
+  if (status && status.takeoverPaused) label = "TAKEOVER PAUSED";
+  else if (status && (mode === "handoff" || status.handoffActive || status.activeHandoff)) label = "HANDOFF";
+  else if (mode === "watch") label = "WATCH";
+  badge.textContent = label;
+  badge.className = "mode-badge " + label.toLowerCase().replace(/\s+/g, "-");
+  const toggle = $("browser-mode-toggle");
+  const isWatch = mode === "watch";
+  toggle.textContent = isWatch ? "Agent" : "Watch";
+  toggle.onclick = async () => {
+    const next = isWatch ? "agent" : "watch";
+    try {
+      const updated = await api("/api/tasks/" + encodeURIComponent(activeTurnTaskId || ROOT) + "/browser/mode",
+        {method: "POST", body: JSON.stringify({mode: next})});
+      updateBrowserWatch(updated);
+    } catch (e) { alert(e.message); }
+  };
+  const resume = $("browser-resume-agent");
+  resume.hidden = !(status && status.takeoverPaused);
+  resume.onclick = async () => {
+    try {
+      await api("/api/tasks/" + encodeURIComponent(activeTurnTaskId || ROOT) + "/browser/takeover/end",
+        {method: "POST", body: JSON.stringify({})});
+      await refreshBrowserStatus();
+    } catch (e) { alert(e.message); }
+  };
+}
+
+async function refreshBrowserStatus() {
+  if (!browserHandoffEnabled) return;
+  try {
+    const status = await api("/api/tasks/" + encodeURIComponent(activeTurnTaskId || ROOT) + "/browser/status");
+    updateBrowserWatch(status || {});
+  } catch (e) { /* browser backend unavailable */ }
+}
+
+async function loadBrowserWatchIframe(force) {
+  const iframe = $("browser-watch-iframe");
+  const taskId = activeTurnTaskId || ROOT;
+  const now = Date.now();
+  const cachedFresh = iframe.dataset.loaded === "1" &&
+    iframe.dataset.taskId === taskId &&
+    (now - watchTokenIssuedAt) < 240000 &&
+    (!watchTokenExpiresAt || now < watchTokenExpiresAt);
+  if (!force && cachedFresh) { iframe.hidden = false; return; }
+  const data = await api("/api/tasks/" + encodeURIComponent(taskId) + "/browser/live-view-token",
+    {method: "POST", body: JSON.stringify({mode: "view", ttlSeconds: 300})});
+  if (!data || !data.token) throw new Error("live view token unavailable");
+  iframe.src = "/api/tasks/" + encodeURIComponent(taskId) + "/browser/viewer?token=" + encodeURIComponent(data.token);
+  iframe.dataset.loaded = "1";
+  iframe.dataset.taskId = taskId;
+  watchTokenIssuedAt = Date.now();
+  watchTokenExpiresAt = typeof data.expiresAt === "number" ? data.expiresAt : 0;
+  iframe.hidden = false;
+}
+
+function setupBrowserHandoff(info) {
+  browserHandoffEnabled = Boolean(info && info.browser_handoff_enabled);
+  const btn = $("browser-live-btn");
+  btn.hidden = !browserHandoffEnabled;
+  if (!browserHandoffEnabled) return;
+  btn.onclick = async () => {
+    const panel = $("browser-watch-panel");
+    const opening = panel.hidden;
+    panel.hidden = !opening;
+    if (!opening) return;
+    try { await loadBrowserWatchIframe(true); } catch (e) { alert(e.message); }
+    await refreshBrowserStatus();
+  };
 }
 
 async function refreshApprovals() {
@@ -642,6 +802,7 @@ function render(data) {
   $("transcript").hidden = !data.turns.length;
   conversationHasImages = data.turns.some((t) => Array.isArray(t.uploads) && t.uploads.some((u) => u.kind !== "file"));
   const last = data.turns[data.turns.length - 1];
+  activeTurnTaskId = (last && last.id) || activeTurnTaskId || ROOT;
   conversationModel = last && last.model ? last.model : null;
   conversationCategory = last && last.category ? last.category : null;
   if (modelInfoLoaded) updateAttachState();
@@ -679,6 +840,10 @@ function render(data) {
 
 async function refresh() {
   refreshApprovals();
+  if (browserHandoffEnabled && !$("browser-watch-panel").hidden) {
+    refreshBrowserStatus();
+    loadBrowserWatchIframe().catch(() => {});
+  }
   try { render(await api("/api/tasks/" + encodeURIComponent(ROOT) + "/thread")); }
   catch (e) { $("turns").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
@@ -779,6 +944,7 @@ $("delete").onclick = async () => {
     const info = await api("/api/info");
     setupModelPicker(info);
     setupCategoryPicker(info);
+    setupBrowserHandoff(info);
   } catch (e) { /* keep free text */ }
   await refreshExtensions();
   refresh();

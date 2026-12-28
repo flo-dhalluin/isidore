@@ -14,6 +14,7 @@
  * handoff is active, and `closeControlSockets(taskId)` tears them down the
  * moment a handoff ends.
  */
+import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import net from "node:net";
 import tls from "node:tls";
@@ -28,7 +29,8 @@ export interface VncProxyOptions {
   tokens: TokenRegistry;
   adminToken: string;
   getUpstreamUrl: (taskId: string) => string | null;
-  controlSecret: string;
+  controlSecret?: string;
+  controlSecretFile?: string | null;
   isHandoffActive?: (taskId: string) => boolean;
 }
 
@@ -313,6 +315,17 @@ function authenticate(
 
 export function registerVncProxy(app: FastifyInstance, opts: VncProxyOptions): VncProxyController {
   const activeControlSockets = new Map<string, Set<Duplex>>();
+  const resolveControlSecret = (): string => {
+    if (opts.controlSecret) return opts.controlSecret;
+    if (opts.controlSecretFile) {
+      try {
+        return readFileSync(opts.controlSecretFile, "utf8").trim();
+      } catch {
+        return "";
+      }
+    }
+    return "";
+  };
 
   const trackControlSocket = (taskId: string, socket: Duplex): void => {
     let set = activeControlSockets.get(taskId);
@@ -536,7 +549,7 @@ export function registerVncProxy(app: FastifyInstance, opts: VncProxyOptions): V
         `Sec-WebSocket-Version: ${stripCrlf(wsVersion)}`,
       ];
       if (wsProtocol) lines.push(`Sec-WebSocket-Protocol: ${stripCrlf(wsProtocol)}`);
-      lines.push(`X-Browser-Control-Secret: ${stripCrlf(opts.controlSecret)}`);
+      lines.push(`X-Browser-Control-Secret: ${stripCrlf(resolveControlSecret())}`);
       // Some WebSocket clients (and proxies) expect an Origin; forwarding the
       // original is harmless here because the upstream is loopback-only and
       // authenticates solely by the control secret.

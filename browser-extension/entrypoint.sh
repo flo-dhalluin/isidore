@@ -22,8 +22,21 @@ export BROWSER_MCP_PORT="${BROWSER_MCP_PORT:-8931}"
 if [ -z "${CLAUDEZILLA_AUTOSTART_CMD:-}" ]; then
   export CLAUDEZILLA_AUTOSTART_CMD='["/opt/browser-ext/start-browser.sh"]'
 fi
+if [ -z "${BROWSER_CONTROL_SECRET:-}" ] && [ -n "${BROWSER_CONTROL_SECRET_FILE:-}" ]; then
+  if [ -s "${BROWSER_CONTROL_SECRET_FILE}" ]; then
+    BROWSER_CONTROL_SECRET="$(tr -d '\r\n' < "${BROWSER_CONTROL_SECRET_FILE}")"
+  fi
+  if [ -z "${BROWSER_CONTROL_SECRET:-}" ]; then
+    mkdir -p "$(dirname "${BROWSER_CONTROL_SECRET_FILE}")"
+    # Avoid a downstream `head` in a pipefail pipeline: it can SIGPIPE early.
+    BROWSER_CONTROL_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    (umask 0077; printf '%s\n' "${BROWSER_CONTROL_SECRET}" > "${BROWSER_CONTROL_SECRET_FILE}")
+    chmod 0600 "${BROWSER_CONTROL_SECRET_FILE}"
+  fi
+  export BROWSER_CONTROL_SECRET
+fi
 if [ -z "${BROWSER_CONTROL_SECRET:-}" ]; then
-  # Local/development fallback; compose should inject a per-task secret.
+  # Local/development fallback; compose shares the secret via a volume/file.
   # (Avoid a downstream `head` in a pipefail pipeline: it can SIGPIPE early.)
   export BROWSER_CONTROL_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 fi

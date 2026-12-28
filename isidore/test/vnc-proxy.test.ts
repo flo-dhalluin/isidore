@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Fastify from "fastify";
 import type { AddressInfo } from "node:net";
 import net from "node:net";
@@ -166,6 +169,7 @@ async function makeApp(options: {
   registryHandoff?: () => boolean;
   secret?: string;
   controlSecret?: string;
+  controlSecretFile?: string;
 } = {}) {
   const liveViewTokens = new LiveViewTokenRegistry({
     secret: options.secret ?? "live-secret",
@@ -181,7 +185,9 @@ async function makeApp(options: {
     adminToken: ADMIN,
     getUpstreamUrl: () =>
       options.upstream === undefined ? "http://127.0.0.1:1" : options.upstream,
-    controlSecret: options.controlSecret ?? SECRET,
+    ...(options.controlSecretFile !== undefined
+      ? { controlSecretFile: options.controlSecretFile }
+      : { controlSecret: options.controlSecret ?? SECRET }),
     ...(options.handoffActive ? { isHandoffActive: options.handoffActive } : {}),
   });
   await app.listen({ port: 0, host: "127.0.0.1" });
@@ -626,5 +632,40 @@ test("upgrade forwarding strips CRLF from injected control secret", async () => 
   } finally {
     await ctx.app.close();
     await upstream.close();
+  }
+});
+
+test("controlSecretFile is read dynamically on each WebSocket upgrade", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-vnc-secret-"));
+  const secretFile = join(dir, "control-secret");
+  const upstream = await startMockUpstream();
+  const ctx = await makeApp({
+    upstream: `http://127.0.0.1:${upstream.port}`,
+    controlSecretFile: secretFile,
+  });
+  try {
+    // The shared-volume file may be created after isidore starts.
+    writeFileSync(secretFile, "first-secret\n", { mode: 0o600 });
+    const first = await rawUpgrade(ctx.port, {
+      pathName: "/api/tasks/t_secret/browser/vnc/ws",
+      headers: { Authorization: `Bearer ${ADMIN}` },
+    });
+    assert.equal(first.status, 101);
+    first.socket.destroy();
+    assert.equal(upstream.requests[0].headers["x-browser-control-secret"], "first-secret");
+
+    // Rotating the file takes effect without recreating the app.
+    writeFileSync(secretFile, "second-secret\n", { mode: 0o600 });
+    const second = await rawUpgrade(ctx.port, {
+      pathName: "/api/tasks/t_secret/browser/vnc/ws",
+      headers: { Authorization: `Bearer ${ADMIN}` },
+    });
+    assert.equal(second.status, 101);
+    second.socket.destroy();
+    assert.equal(upstream.requests[1].headers["x-browser-control-secret"], "second-secret");
+  } finally {
+    await ctx.app.close();
+    await upstream.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

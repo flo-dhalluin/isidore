@@ -655,9 +655,12 @@ export class Runner {
    */
   private resolveTools(task: Task): ResolvedTool[] {
     const extensions = Array.isArray(task.extensions) ? task.extensions : [];
+    const env = this.toolsUrl ? { ...this.baseEnv, ISIDORE_TOOLS_URL: this.toolsUrl } : this.baseEnv;
     if (!this.registry) {
-      const env = this.toolsUrl ? { ...this.baseEnv, ISIDORE_TOOLS_URL: this.toolsUrl } : this.baseEnv;
-      return builtinManifests(env, undefined, { enabledExtensions: new Set(extensions) }).map((manifest) => ({
+      const builtinEnv = this.mcpProxyBaseUrl
+        ? { ...env, ISIDORE_BROWSER_PROXY_URL: this.mcpProxyBaseUrl }
+        : env;
+      return builtinManifests(builtinEnv, undefined, { enabledExtensions: new Set(extensions) }).map((manifest) => ({
         manifest,
         cachePath: null,
       }));
@@ -668,7 +671,7 @@ export class Runner {
     const inherited = task.inherited_tools ?? undefined;
     const warnings: string[] = [];
     const resolved = this.registry.resolveFor(
-      { rootId: rootId(task), taskId: task.id, inherited, extensions },
+      { rootId: rootId(task), taskId: task.id, inherited, extensions, env },
       warnings,
     );
     for (const warning of warnings) console.error(`isidore: tool resolution: ${warning}`);

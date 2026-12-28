@@ -765,24 +765,36 @@ export function createRegistryExtension(options: RegistryExtensionOptions): Exte
     // the worker never sees the approval id. Emit approval_wait keyed by the Pi
     // tool call id so ISIDORE_TASK_TIMEOUT pauses for the whole wait — this also
     // covers nested codemode calls (parentToolCallId set).
-    const approvalToolCalls = new Set<string>();
+    const approvalToolCalls = new Map<string, { toolId: string; toolName: string }>();
+    const approvalWaitInfo = (toolName: string): { toolId: string; toolName: string } | null => {
+      if (toolName === APPROVALS_MCP_TOOL) {
+        return { toolId: "builtin:approvals", toolName: "approvals" };
+      }
+      if (BROWSER_APPROVAL_MCP_TOOLS.has(toolName)) {
+        return { toolId: "builtin:browser", toolName };
+      }
+      return null;
+    };
     pi.on("tool_execution_start", (event) => {
-      if (event.toolName !== APPROVALS_MCP_TOOL) return;
-      approvalToolCalls.add(event.toolCallId);
+      const info = approvalWaitInfo(event.toolName);
+      if (!info) return;
+      approvalToolCalls.set(event.toolCallId, info);
       options.onApprovalWait?.({
         phase: "start",
         approvalId: event.toolCallId,
-        toolId: "builtin:approvals",
-        toolName: "approvals",
+        toolId: info.toolId,
+        toolName: info.toolName,
       });
     });
     pi.on("tool_execution_end", (event) => {
-      if (!approvalToolCalls.delete(event.toolCallId)) return;
+      const info = approvalToolCalls.get(event.toolCallId);
+      if (!info) return;
+      approvalToolCalls.delete(event.toolCallId);
       options.onApprovalWait?.({
         phase: "end",
         approvalId: event.toolCallId,
-        toolId: "builtin:approvals",
-        toolName: "approvals",
+        toolId: info.toolId,
+        toolName: info.toolName,
       });
     });
 
@@ -830,6 +842,11 @@ const TOOLS_MCP_OPERATIONS: ReadonlySet<string> = new Set([
 
 /** The builtin approvals MCP operation whose wait must pause ISIDORE_TASK_TIMEOUT. */
 const APPROVALS_MCP_TOOL = "mcp__approvals__request_approval";
+/** Browser MCP tools that block on a human decision and must pause the task timeout. */
+const BROWSER_APPROVAL_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "mcp__browser__browser_handoff",
+  "mcp__browser__browser_evaluate",
+]);
 
 function toolsMcpOperation(toolName: string): string | null {
   if (!TOOLS_MCP_OPERATIONS.has(toolName)) return null;

@@ -21,6 +21,11 @@ services:
     image: ${ISIDORE_IMAGE_REGISTRY:-ghcr.io/flo-dhalluin}/isidore-browser:${ISIDORE_IMAGE_TAG:-latest}
     pull_policy: always
 
+  browser-extension:
+    image: ${ISIDORE_IMAGE_REGISTRY:-ghcr.io/flo-dhalluin}/isidore-browser-extension:${ISIDORE_IMAGE_TAG:-latest}
+    pull_policy: always
+    profiles: ["extension"]
+
   isidore:
     image: ${ISIDORE_IMAGE_REGISTRY:-ghcr.io/flo-dhalluin}/isidore:${ISIDORE_IMAGE_TAG:-latest}
     pull_policy: always

@@ -141,6 +141,7 @@ export type AuditKind =
   | "credential_leaked_to_workspace"
   | "approval_created"
   | "approval_resolved"
+  | "browser_handoff"
   | "categories_update"
   | "categories_reset";
 
@@ -159,6 +160,16 @@ export interface AuditEntry {
   approval_id?: string;
   decision?: "approved" | "denied" | "expired" | "cancelled";
   note?: string;
+  /** Browser handoff audit details (action is kept for compatibility). */
+  action?: string;
+  task_id?: string;
+  status?: string;
+  reason?: string;
+  duration_ms?: number;
+  url?: string | null;
+  title?: string | null;
+  before_screenshot_bytes?: number;
+  after_screenshot_bytes?: number;
 }
 
 export const MIN_SECRET_LENGTH = 8;
