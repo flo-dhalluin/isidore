@@ -1,0 +1,14 @@
+{
+  "name": "isidore-browser-extension",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Extension-based Firefox MCP server with noVNC human handoff",
+  "scripts": {
+    "start": "node mcp/server.js",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

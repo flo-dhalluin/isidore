@@ -1,0 +1,17 @@
+{
+  "policies": {
+    "DisableAppUpdate": true,
+    "BackgroundAppUpdate": false,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "OfferToSaveLogins": false,
+    "PasswordManagerEnabled": false,
+    "CaptivePortal": false,
+    "ExtensionSettings": {
+      "claudezilla@boot.industries": {
+        "installation_mode": "force_installed",
+        "install_url": "file:///opt/browser-ext/claudezilla@boot.industries.xpi"
+      }
+    }
+  }
+}

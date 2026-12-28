@@ -1,0 +1,9 @@
+{
+  "name": "claudezilla",
+  "description": "Isidore browser extension native messaging host",
+  "path": "/opt/browser-ext/host/index.js",
+  "type": "stdio",
+  "allowed_extensions": [
+    "claudezilla@boot.industries"
+  ]
+}
