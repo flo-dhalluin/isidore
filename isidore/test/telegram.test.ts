@@ -1687,3 +1687,75 @@ test("photo turns gate vision on the parent task's category model when no chat o
   );
 });
 
+
+test("browser_handoff approvals render the handoff card and resolve via callbacks", async () => {
+  await withBot(async ({ bot, approvals, api, secret }) => {
+    const approval = makeApproval(approvals, {
+      origin: "telegram:42",
+      tool_name: "browser_handoff",
+      tool_version: null,
+      summary: "Complete 2FA <now>",
+      summary_source: "agent",
+      kind: "browser_handoff",
+      handoff: {
+        task_id: "t_aaaaaaaaaaaa",
+        mode: "handoff",
+        live_view_path: "/api/tasks/t_aaaaaaaaaaaa/browser/viewer",
+        instructions: "Enter code <&>",
+      },
+      args: {
+        reason: "Complete 2FA <now>",
+        instructions: "Enter code <&>",
+        live_view_path: "/api/tasks/t_aaaaaaaaaaaa/browser/viewer",
+      },
+    });
+    await bot.notifyApproval(approval);
+    const sent = () => api.calls.filter((c) => c.method === "sendMessage");
+    assert.equal(sent().length, 1);
+    const text = sent()[0].body.text as string;
+    assert.match(text, /<b>Browser handoff required<\/b>/);
+    assert.match(text, /not verified by isidore/);
+    assert.match(text, /Complete 2FA &lt;now&gt;/);
+    assert.match(text, /Enter code &lt;&amp;&gt;/);
+    assert.doesNotMatch(text, /<now>/);
+    assertBalancedTags(text);
+    const buttons = sent()[0].body.reply_markup.inline_keyboard[0];
+    assert.equal(buttons[0].text, "Done — return control");
+    assert.equal(buttons[0].callback_data, `approve_req:${approval.id}`);
+    assert.equal(buttons[1].text, "Cancel handoff");
+    assert.equal(buttons[1].callback_data, `deny_req:${approval.id}`);
+
+    const query = callbackQuery(`approve_req:${approval.id}`);
+    bot.handleWebhook(secret, query);
+    await until(() => approvals.get(approval.id)?.status === "approved");
+    assert.equal(approvals.get(approval.id)?.resolved_by, "telegram:42");
+    await until(() => api.calls.some((c) => c.method === "editMessageText"));
+    const edited = api.calls.filter((c) => c.method === "editMessageText").at(-1)!;
+    assert.match(edited.body.text, /Browser handoff required/);
+    assert.match(edited.body.text, /<b>Approved<\/b>/);
+    assertBalancedTags(edited.body.text);
+
+    const second = makeApproval(approvals, {
+      origin: "telegram:42",
+      tool_name: "browser_handoff",
+      tool_version: null,
+      summary: "Second handoff",
+      summary_source: "agent",
+      kind: "browser_handoff",
+      args: { reason: "Second handoff" },
+    });
+    await bot.notifyApproval(second);
+    const denyQuery = callbackQuery(`deny_req:${second.id}`);
+    bot.handleWebhook(secret, denyQuery);
+    await until(() => approvals.get(second.id)?.status === "denied");
+    await until(() =>
+      api.calls.some(
+        (c) => c.method === "answerCallbackQuery" && c.body.callback_query_id === denyQuery.callback_query.id,
+      ),
+    );
+    const answer = api.calls.find(
+      (c) => c.method === "answerCallbackQuery" && c.body.callback_query_id === denyQuery.callback_query.id,
+    )!;
+    assert.equal(answer.body.text, "Denied");
+  });
+});

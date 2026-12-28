@@ -1100,7 +1100,7 @@ export class TelegramBot {
   async notifyApproval(approval: ApprovalRequest): Promise<void> {
     if (!approval || approval.status !== "pending") return;
     const text = this.formatApproval(approval);
-    const reply_markup = this.approvalKeyboard(approval.id);
+    const reply_markup = this.approvalKeyboard(approval);
     const chats = approval.origin.startsWith("telegram:")
       ? [approval.origin.slice("telegram:".length)]
       : [...this.allowedChats];
@@ -1124,7 +1124,8 @@ export class TelegramBot {
    */
   private formatApproval(approval: ApprovalRequest, suffix = ""): string {
     const tool = escapeHtml(approval.tool_name) + (approval.tool_version === null ? "" : ` v${approval.tool_version}`);
-    const headerLines = ["<b>Approval required</b>", `tool: ${tool}`];
+    const heading = approval.kind === "browser_handoff" ? "<b>Browser handoff required</b>" : "<b>Approval required</b>";
+    const headerLines = [heading, `tool: ${tool}`];
     if (approval.summary_source === "agent") {
       headerLines.push("<i>description provided by the agent - not verified by isidore</i>");
     }
@@ -1158,11 +1159,21 @@ export class TelegramBot {
   }
 
   /** Build the inline keyboard, validating the Bot API 64-byte callback cap. */
-  private approvalKeyboard(id: string): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } {
+  private approvalKeyboard(
+    approvalOrId: ApprovalRequest | string,
+  ): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } {
+    const id = typeof approvalOrId === "string" ? approvalOrId : approvalOrId.id;
+    const isHandoff = typeof approvalOrId !== "string" && approvalOrId.kind === "browser_handoff";
     return {
       inline_keyboard: [[
-        { text: "Approve", callback_data: approvalCallbackData("approve", id) },
-        { text: "Deny", callback_data: approvalCallbackData("deny", id) },
+        {
+          text: isHandoff ? "Done — return control" : "Approve",
+          callback_data: approvalCallbackData("approve", id),
+        },
+        {
+          text: isHandoff ? "Cancel handoff" : "Deny",
+          callback_data: approvalCallbackData("deny", id),
+        },
       ]],
     };
   }
