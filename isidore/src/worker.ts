@@ -354,6 +354,19 @@ async function main(): Promise<number> {
 
     await session.bindExtensions({});
 
+    // Pi restores the transcript's loadout when the session is created. A tool
+    // removed by an earlier, narrower turn is therefore still inactive even
+    // though this turn registered it again. Re-assert the runner-composed set
+    // after extensions have bound. Unknown names are ignored by Pi, so tools
+    // filtered out of this turn (and thus never registered) stay inactive;
+    // asynchronously registered MCP tools keep their existing restoration.
+    if (toolsProvided) {
+      const requestedToolNames = tools.flatMap((tool) =>
+        tool.manifest.status === "active" && tool.manifest.kind !== "mcp" ? [tool.manifest.name] : [],
+      );
+      session.setActiveToolsByName([...new Set([...session.getActiveToolNames(), ...requestedToolNames])]);
+    }
+
     if (!interruptRequested) {
       const images =
         Array.isArray(request.images) && request.images.length > 0

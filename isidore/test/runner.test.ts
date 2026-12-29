@@ -2784,7 +2784,7 @@ test("buildHistory trims oldest turns so the history array fits max_context_char
   }
 });
 
-test("worker gates codemode/tool_search by request.tools and wires category extras", async () => {
+test("worker gates extensions by request.tools, restores them after a narrow turn, and wires category extras", async () => {
   const dir = mkdtempSync(join(tmpdir(), "isidore-worker-"));
   const agentDir = join(dir, "pi");
   mkdirSync(agentDir, { recursive: true });
@@ -2937,6 +2937,45 @@ test("worker gates codemode/tool_search by request.tools and wires category extr
     const partialNames = toolNames(partial.requests[0]);
     assert.ok(partialNames.includes("codemode"), `expected codemode in ${partialNames}`);
     assert.ok(!partialNames.includes("tool_search"), `unexpected tool_search in ${partialNames}`);
+
+    // A command tool removed by a narrow follow-up must become active again
+    // when a later turn includes it in request.tools. All three workers reopen
+    // the same session in the same workspace, reproducing category changes
+    // across turns rather than merely testing a fresh session.
+    const commandTool = {
+      manifest: {
+        id: "tl_000000000070",
+        name: "session_echo",
+        version: 1,
+        kind: "command",
+        description: "session restoration regression tool",
+        scope: "global",
+        status: "active",
+        input_schema: { type: "object", properties: {} },
+        command: { argv: ["echo", "restored"], files: {} },
+        provenance: { task_id: null, root_id: null, origin: "human", created_at: "now", sha256: "test" },
+      },
+      cachePath: null,
+    };
+    const subagentManifest = builtinManifests({}, undefined, { enabledExtensions: new Set(["subagent"]) }).find(
+      (manifest) => manifest.id === "builtin:subagent",
+    );
+    assert.ok(subagentManifest);
+    const wideTools = [commandTool, { manifest: subagentManifest, cachePath: null }];
+    const wideFirst = await runWorker({ tools: wideTools }, "restore");
+    const narrow = await runWorker({ tools: [] }, "restore");
+    const wideAgain = await runWorker({ tools: wideTools }, "restore");
+    assert.equal(wideFirst.code, 0, wideFirst.stderr);
+    assert.equal(narrow.code, 0, narrow.stderr);
+    assert.equal(wideAgain.code, 0, wideAgain.stderr);
+    for (const name of ["session_echo", "subagent"]) {
+      assert.ok(toolNames(wideFirst.requests[0]).includes(name), `first wide turn omitted ${name}`);
+      assert.ok(!toolNames(narrow.requests[0]).includes(name), `narrow turn retained ${name}`);
+      assert.ok(
+        toolNames(wideAgain.requests[0]).includes(name),
+        `${name} stayed inactive after restoration: ${toolNames(wideAgain.requests[0])}`,
+      );
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
