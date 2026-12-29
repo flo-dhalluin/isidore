@@ -961,3 +961,113 @@ test("isidore-askpass is a reserved source file; ensureAskpassHelper enforces th
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("builtin:browser stays legacy unless extension backend or browser_extension is enabled", () => {
+  const legacyUrl = "http://browser:8931/mcp";
+  const extUrl = "http://browser-extension:8931/mcp";
+  const legacy = builtinManifests({ PI_SANDBOX_BROWSER_URL: legacyUrl }, 8920).find((m) => m.id === "builtin:browser");
+  assert.ok(legacy);
+  // Backend unset or explicitly selenium with the extension toggle off: byte-identical legacy entry (no headers).
+  const withoutTimestamp = (entry: any) =>
+    entry ? { ...entry, provenance: { ...entry.provenance, created_at: "" } } : entry;
+  for (const env of [
+    { PI_SANDBOX_BROWSER_URL: legacyUrl },
+    { PI_SANDBOX_BROWSER_URL: legacyUrl, PI_SANDBOX_BROWSER_EXT_URL: extUrl },
+    { PI_SANDBOX_BROWSER_URL: legacyUrl, PI_SANDBOX_BROWSER_EXT_URL: extUrl, PI_SANDBOX_BROWSER_BACKEND: "selenium" },
+  ]) {
+    const entry = builtinManifests(env, 8920).find((m) => m.id === "builtin:browser");
+    assert.deepEqual(withoutTimestamp(entry), withoutTimestamp(legacy));
+    assert.deepEqual(entry?.mcp, { url: legacyUrl, exposure: "direct", timeout: 120 });
+    assert.equal(entry?.mcp?.headers, undefined);
+  }
+
+  const extensionDescription =
+    "Headed Firefox (extension-driven): open pages, read and interact with them, fill forms, take screenshots, and call browser_handoff for human help (2FA, CAPTCHA, trusted clicks)";
+  const byBackend = builtinManifests(
+    { PI_SANDBOX_BROWSER_URL: legacyUrl, PI_SANDBOX_BROWSER_EXT_URL: extUrl, PI_SANDBOX_BROWSER_BACKEND: "extension" },
+    8920,
+  ).find((m) => m.id === "builtin:browser");
+  const byToggle = builtinManifests(
+    { PI_SANDBOX_BROWSER_URL: legacyUrl, PI_SANDBOX_BROWSER_EXT_URL: extUrl },
+    8920,
+    { enabledExtensions: new Set(["browser_extension"]) },
+  ).find((m) => m.id === "builtin:browser");
+  assert.ok(byBackend && byToggle);
+  for (const entry of [byBackend, byToggle]) {
+    assert.equal(entry.description, extensionDescription);
+    assert.equal(entry.mcp?.url, "http://127.0.0.1:8920/mcp/browser");
+    assert.equal(entry.mcp?.exposure, "direct");
+    assert.equal(entry.mcp?.timeout, 620);
+    assert.deepEqual(entry.mcp?.headers, { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" });
+  }
+  assert.deepEqual(withoutTimestamp(byToggle), withoutTimestamp(byBackend));
+
+  // ISIDORE_BROWSER_PROXY_URL overrides the loopback port fallback.
+  const proxied = builtinManifests(
+    {
+      PI_SANDBOX_BROWSER_EXT_URL: extUrl,
+      PI_SANDBOX_BROWSER_BACKEND: "extension",
+      ISIDORE_BROWSER_PROXY_URL: "http://isidore:9000/",
+    },
+  ).find((m) => m.id === "builtin:browser");
+  assert.equal(proxied?.mcp?.url, "http://isidore:9000/mcp/browser");
+
+  // Without a port or proxy URL the extension entry points directly at the upstream.
+  const direct = builtinManifests({
+    PI_SANDBOX_BROWSER_BACKEND: "extension",
+    PI_SANDBOX_BROWSER_EXT_URL: extUrl,
+  }).find((m) => m.id === "builtin:browser");
+  assert.equal(direct?.mcp?.url, extUrl);
+  assert.equal(direct?.description, extensionDescription);
+
+  // The optional extension name and builtin:browser are reserved.
+  const dir = tempDir();
+  try {
+    const registry = new ToolRegistry(dir, {});
+    for (const name of ["browser", "browser_extension"]) {
+      assert.throws(() => registry.create(commandInput(name), convOwner("t_a")), /reserved/);
+    }
+    assert.ok(
+      builtinManifests({}, 8920, { enabledExtensions: new Set(["browser_extension"]) }).some(
+        (entry) => entry.id === "builtin:browser_extension" && entry.name === "browser_extension",
+      ),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("port 0 disables loopback fallbacks and misconfigured extension toggles keep the legacy browser", () => {
+  // port: 0 is not a usable loopback port: no local builtin URL fallbacks.
+  assert.ok(!builtinManifests({}, 0).some((m) => m.kind === "mcp"));
+  const extWithPortZero = builtinManifests(
+    {
+      PI_SANDBOX_BROWSER_BACKEND: "extension",
+      PI_SANDBOX_BROWSER_EXT_URL: "http://browser-extension:8931/mcp",
+    },
+    0,
+  ).find((m) => m.id === "builtin:browser");
+  assert.equal(extWithPortZero?.mcp?.url, "http://browser-extension:8931/mcp");
+
+  // Enabling browser_extension on the Selenium backend without an extension
+  // URL falls back to the legacy browser instead of silently dropping it.
+  const noExtUrl = builtinManifests(
+    { PI_SANDBOX_BROWSER_URL: "http://browser:8931/mcp" },
+    8920,
+    { enabledExtensions: new Set(["browser_extension"]) },
+  ).find((m) => m.id === "builtin:browser");
+  assert.ok(noExtUrl);
+  assert.equal(noExtUrl.mcp?.url, "http://browser:8931/mcp");
+  assert.equal(noExtUrl.mcp?.timeout, 120);
+  assert.equal(noExtUrl.mcp?.headers, undefined);
+
+  // An explicit extension backend may fall back to PI_SANDBOX_BROWSER_URL.
+  const backendFallback = builtinManifests(
+    {
+      PI_SANDBOX_BROWSER_BACKEND: "extension",
+      PI_SANDBOX_BROWSER_URL: "http://browser-ext.internal:8931/mcp",
+    },
+    8920,
+  ).find((m) => m.id === "builtin:browser");
+  assert.equal(backendFallback?.mcp?.url, "http://127.0.0.1:8920/mcp/browser");
+});

@@ -134,3 +134,69 @@ test("loadSettings honors ISIDORE_CATEGORIES_FILE and fails fast on missing/inva
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("loadSettings reads browser backend, extension URL and live-view secrets", () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-config-"));
+  try {
+    withEnv(
+      {
+        ISIDORE_STATE: dir,
+        ISIDORE_TOKEN: "t",
+        PI_SANDBOX_BROWSER_BACKEND: "extension",
+        PI_SANDBOX_BROWSER_URL: "http://browser:8931/mcp",
+        PI_SANDBOX_BROWSER_EXT_URL: undefined,
+        ISIDORE_BROWSER_CONTROL_SECRET: "control-secret-value",
+        BROWSER_CONTROL_SECRET: "fallback-secret",
+        ISIDORE_LIVE_VIEW_SECRET: "live-view-secret-value",
+      },
+      () => {
+        const settings = loadSettings();
+        assert.equal(settings.browserBackend, "extension");
+        assert.equal(settings.browserExtUrl, "http://browser:8931/mcp");
+        assert.equal(settings.browserControlSecret, "control-secret-value");
+        assert.equal(settings.liveViewSecret, "live-view-secret-value");
+      },
+    );
+    withEnv(
+      {
+        ISIDORE_STATE: dir,
+        ISIDORE_TOKEN: "t",
+        PI_SANDBOX_BROWSER_BACKEND: undefined,
+        PI_SANDBOX_BROWSER_URL: "http://browser:8931/mcp",
+        PI_SANDBOX_BROWSER_EXT_URL: undefined,
+        ISIDORE_BROWSER_CONTROL_SECRET: undefined,
+        BROWSER_CONTROL_SECRET: "fallback-secret",
+        ISIDORE_BROWSER_CONTROL_SECRET_FILE: undefined,
+        ISIDORE_LIVE_VIEW_SECRET: undefined,
+      },
+      () => {
+        const settings = loadSettings();
+        assert.equal(settings.browserBackend, "selenium");
+        assert.equal(settings.browserExtUrl, null);
+        assert.equal(settings.browserControlSecret, "fallback-secret");
+        assert.equal(settings.browserControlSecretFile, null);
+        assert.equal(settings.liveViewSecret, null);
+      },
+    );
+    // A control-secret file is kept separate and not cached into the secret
+    // field at startup, so per-request readers see rotations/new files.
+    const secretFile = join(dir, "control-secret");
+    writeFileSync(secretFile, "file-secret\n");
+    withEnv(
+      {
+        ISIDORE_STATE: dir,
+        ISIDORE_TOKEN: "t",
+        ISIDORE_BROWSER_CONTROL_SECRET: undefined,
+        BROWSER_CONTROL_SECRET: undefined,
+        ISIDORE_BROWSER_CONTROL_SECRET_FILE: secretFile,
+      },
+      () => {
+        const settings = loadSettings();
+        assert.equal(settings.browserControlSecret, null);
+        assert.equal(settings.browserControlSecretFile, secretFile);
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

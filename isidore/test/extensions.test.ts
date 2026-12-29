@@ -355,3 +355,56 @@ test("subagent extension registers the tool and rejects invalid modes/profiles w
   assert.equal(emptyModel.isError, true);
   assert.match(emptyModel.content[0].text, /must be a non-empty model/);
 });
+
+test("browser_extension enablement is per conversation, inherited by follow-ups, and admin-only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-extensions-"));
+  const settings = settingsFor(dir);
+  const { app, tokens } = await createApp(settings);
+  try {
+    const root = await makeTask(app, "start browser");
+    const other = await makeTask(app, "other browser");
+    const taskToken = tokens.issue(root);
+    const hasBrowserExtension = (task: any): boolean =>
+      workerRequest(task).tools.some((tool: any) => tool.manifest.id === "builtin:browser_extension");
+
+    assert.deepEqual(root.extensions, []);
+    assert.ok(!hasBrowserExtension(root));
+
+    // Task tokens cannot toggle the optional extension for their conversation.
+    for (const action of ["enable", "disable"]) {
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/tasks/${root.id}/extensions/browser_extension/${action}`,
+        headers: bearer(taskToken),
+      });
+      assert.equal(res.statusCode, 401);
+    }
+
+    const enabled = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${root.id}/extensions/browser_extension/enable`,
+      headers: adminAuth,
+    });
+    assert.equal(enabled.statusCode, 200);
+    assert.equal(enabled.json().extension.enabled, true);
+
+    const inherited = await followup(app, root.id, "next turn");
+    assert.deepEqual(inherited.extensions, ["browser_extension"]);
+    assert.ok(hasBrowserExtension(inherited));
+    assert.ok(!hasBrowserExtension(other));
+
+    const disabled = await app.inject({
+      method: "POST",
+      url: `/api/tasks/${root.id}/extensions/browser_extension/disable`,
+      headers: adminAuth,
+    });
+    assert.equal(disabled.statusCode, 200);
+    assert.equal(disabled.json().extension.enabled, false);
+    const off = await followup(app, inherited.id, "after disable");
+    assert.deepEqual(off.extensions, []);
+    assert.ok(!hasBrowserExtension(off));
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

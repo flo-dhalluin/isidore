@@ -30,7 +30,7 @@ function settingsFor(dir: string): Settings {
   return {
     stateDir: join(dir, "state"),
     host: "127.0.0.1",
-    port: 0,
+    port: 8920,
     token: ADMIN,
     model: MODEL_WHITELIST[0],
     models: [...MODEL_WHITELIST],

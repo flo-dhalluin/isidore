@@ -38,6 +38,16 @@ export interface Settings {
   categoriesFile?: string | null;
   /** Parsed/validated category definitions; null => categories feature off. */
   categories?: CategoriesConfig | null;
+  /** Browser MCP backend: legacy headless Selenium or headed Firefox extension. */
+  browserBackend?: "selenium" | "extension";
+  /** Upstream URL for the extension browser MCP (its /mcp endpoint). */
+  browserExtUrl?: string | null;
+  /** Shared secret between isidore and the browser-extension control/VNC endpoints. */
+  browserControlSecret?: string | null;
+  /** File holding the shared control secret (read dynamically per request; compose shared volume). */
+  browserControlSecretFile?: string | null;
+  /** HMAC secret for short-lived browser live-view tokens; generated when unset. */
+  liveViewSecret?: string | null;
 }
 
 function envInt(name: string, fallback: number): number {
@@ -143,6 +153,13 @@ export function loadSettings(): Settings {
       "isidore: categories disabled (no categories config found; set ISIDORE_CATEGORIES_FILE to enable)",
     );
   }
+  const browserBackend = process.env.PI_SANDBOX_BROWSER_BACKEND === "extension" ? "extension" : "selenium";
+  const browserExtUrl =
+    process.env.PI_SANDBOX_BROWSER_EXT_URL ||
+    (browserBackend === "extension" ? process.env.PI_SANDBOX_BROWSER_URL || null : null);
+  const browserControlSecret =
+    process.env.ISIDORE_BROWSER_CONTROL_SECRET || process.env.BROWSER_CONTROL_SECRET || null;
+  const browserControlSecretFile = process.env.ISIDORE_BROWSER_CONTROL_SECRET_FILE || null;
   const settings: Settings = {
     stateDir,
     host: process.env.ISIDORE_HOST ?? "0.0.0.0",
@@ -173,6 +190,11 @@ export function loadSettings(): Settings {
     toolsUrl: process.env.ISIDORE_TOOLS_URL || null,
     categoriesFile,
     categories,
+    browserBackend,
+    browserExtUrl,
+    browserControlSecret,
+    browserControlSecretFile,
+    liveViewSecret: envSecret("ISIDORE_LIVE_VIEW_SECRET") || null,
   };
   // Always publish the effective token (env-provided or generated) so the
   // scheduler can read it from the shared volume.

@@ -152,11 +152,13 @@ export const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "tool_search",
   "mcp",
   "subagent",
+  "browser_extension",
 ]);
 
 /** Builtin names are reserved even when the corresponding URL is unset. */
 const BUILTIN_NAMES: ReadonlySet<string> = new Set([
   "browser",
+  "browser_extension",
   "scheduler",
   "tools",
   "files",
@@ -523,6 +525,8 @@ export function withLiveState(manifest: ToolManifest, index: ToolIndex): ToolMan
 }
 
 const BROWSER_DESCRIPTION = "Headless Firefox: open pages, read and interact with them, fill forms, take screenshots";
+const BROWSER_EXTENSION_DESCRIPTION =
+  "Headed Firefox (extension-driven): open pages, read and interact with them, fill forms, take screenshots, and call browser_handoff for human help (2FA, CAPTCHA, trusted clicks)";
 const SCHEDULER_DESCRIPTION = "Schedule one-shot or recurring tasks that spawn isolated Pi agents";
 const TOOLS_DESCRIPTION =
   "Author and manage this conversation's tools: tool_create, tool_list, tool_get, tool_update, tool_disable, tool_remove, tool_request_promotion. New command/mcp tools are live in the same turn";
@@ -564,7 +568,16 @@ export function builtinManifests(
 ): ToolManifest[] {
   const manifests: ToolManifest[] = [];
   const browserUrl = env.PI_SANDBOX_BROWSER_URL;
-  if (browserUrl) {
+  const useExtension =
+    env.PI_SANDBOX_BROWSER_BACKEND === "extension" || Boolean(opts.enabledExtensions?.has("browser_extension"));
+  const browserExtTarget =
+    env.PI_SANDBOX_BROWSER_EXT_URL ||
+    (env.PI_SANDBOX_BROWSER_BACKEND === "extension" ? env.PI_SANDBOX_BROWSER_URL : undefined);
+  const hasPort = port !== undefined && port > 0;
+  if (browserUrl && !(useExtension && browserExtTarget)) {
+    // Legacy headless Selenium entry: byte-identical to the entrypoint.sh jq block.
+    // Also the safe fallback when browser_extension is toggled on without an
+    // extension backend container/URL configured.
     manifests.push({
       id: "builtin:browser",
       name: "browser",
@@ -576,6 +589,35 @@ export function builtinManifests(
       mcp: { url: browserUrl, exposure: "direct", timeout: 120 },
       provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: browserUrl, headers: {} })) },
     });
+  } else if (useExtension && browserExtTarget) {
+    const proxyBaseRaw = env.ISIDORE_BROWSER_PROXY_URL || (hasPort ? `http://127.0.0.1:${port}` : undefined);
+    if (proxyBaseRaw) {
+      const proxyUrl = `${proxyBaseRaw.replace(/\/+$/, "")}/mcp/browser`;
+      const headers = { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" };
+      manifests.push({
+        id: "builtin:browser",
+        name: "browser",
+        version: 1,
+        kind: "mcp",
+        description: BROWSER_EXTENSION_DESCRIPTION,
+        scope: "global",
+        status: "active",
+        mcp: { url: proxyUrl, headers, exposure: "direct", timeout: APPROVALS_MCP_TIMEOUT_S },
+        provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: proxyUrl, headers })) },
+      });
+    } else {
+      manifests.push({
+        id: "builtin:browser",
+        name: "browser",
+        version: 1,
+        kind: "mcp",
+        description: BROWSER_EXTENSION_DESCRIPTION,
+        scope: "global",
+        status: "active",
+        mcp: { url: browserExtTarget, exposure: "direct", timeout: APPROVALS_MCP_TIMEOUT_S },
+        provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: browserExtTarget, headers: {} })) },
+      });
+    }
   }
   const schedulerUrl = env.PI_SANDBOX_SCHEDULER_URL;
   if (schedulerUrl) {
@@ -592,7 +634,7 @@ export function builtinManifests(
       provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: schedulerUrl, headers })) },
     });
   }
-  const toolsUrl = env.ISIDORE_TOOLS_URL || (port !== undefined ? `http://127.0.0.1:${port}/mcp/tools` : undefined);
+  const toolsUrl = env.ISIDORE_TOOLS_URL || (hasPort ? `http://127.0.0.1:${port}/mcp/tools` : undefined);
   if (toolsUrl) {
     const headers = { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" };
     manifests.push({
@@ -607,7 +649,7 @@ export function builtinManifests(
       provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: toolsUrl, headers })) },
     });
   }
-  const filesUrl = env.ISIDORE_FILES_URL || (port !== undefined ? `http://127.0.0.1:${port}/mcp/files` : undefined);
+  const filesUrl = env.ISIDORE_FILES_URL || (hasPort ? `http://127.0.0.1:${port}/mcp/files` : undefined);
   if (filesUrl) {
     const headers = { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" };
     manifests.push({
@@ -622,7 +664,7 @@ export function builtinManifests(
       provenance: { ...builtinProvenance(), sha256: sha256(canonicalJson({ url: filesUrl, headers })) },
     });
   }
-  const approvalsUrl = env.ISIDORE_APPROVALS_URL || (port !== undefined ? `http://127.0.0.1:${port}/mcp/approvals` : undefined);
+  const approvalsUrl = env.ISIDORE_APPROVALS_URL || (hasPort ? `http://127.0.0.1:${port}/mcp/approvals` : undefined);
   if (approvalsUrl) {
     const headers = { Authorization: "Bearer ${ISIDORE_TASK_TOKEN}" };
     manifests.push({
@@ -1163,6 +1205,8 @@ export class ToolRegistry {
       inherited?: Array<{ id: string; version: number }>;
       /** Optional built-in extensions enabled for THIS task/conversation. */
       extensions?: readonly string[];
+      /** Optional environment override (e.g. the runner's baseEnv). */
+      env?: NodeJS.ProcessEnv;
     },
     warnings: string[] = [],
   ): ResolvedTool[] {
@@ -1188,7 +1232,8 @@ export class ToolRegistry {
     const enabledExtensions = new Set(
       (opts.extensions ?? []).filter((name) => typeof name === "string" && OPTIONAL_EXTENSION_NAMES.has(name)),
     );
-    for (const manifest of builtinManifests(this.env, this.port, { enabledExtensions })) {
+    const effectiveEnv = opts.env ? { ...this.env, ...opts.env } : this.env;
+    for (const manifest of builtinManifests(effectiveEnv, this.port, { enabledExtensions })) {
       push(manifest);
     }
     const active = this.list().filter(

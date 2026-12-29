@@ -24,6 +24,14 @@ export interface OptionalExtensionDefinition {
 
 export const OPTIONAL_EXTENSIONS: readonly OptionalExtensionDefinition[] = [
   {
+    name: "browser_extension",
+    title: "Extension browser + live handoff",
+    description:
+      "Use the headed Firefox extension backend with noVNC human handoff (browser_handoff) instead of headless Selenium for this conversation.",
+    tool: "browser",
+    default_enabled: false,
+  },
+  {
     name: "subagent",
     title: "Sub-agent delegation",
     description:

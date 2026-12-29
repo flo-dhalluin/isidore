@@ -10,6 +10,8 @@ import { CategoriesStore } from "./categories-store.ts";
 import { registerCategoriesApi } from "./categories-api.ts";
 import { registerApprovalsApi } from "./approvals-api.ts";
 import { registerApprovalsMcp } from "./approvals-mcp.ts";
+import { BrowserHandoffManager, registerBrowserHandoffRoutes } from "./browser-handoff.ts";
+import { LiveViewTokenRegistry } from "./live-view-tokens.ts";
 import { CollectionRegistry } from "./collections.ts";
 import { CredentialStore } from "./credentials.ts";
 import { MAX_FILE_BYTES, MAX_FILES_PER_TURN, MAX_UPLOAD_BYTES, MAX_UPLOADS_PER_TURN } from "./limits.ts";
@@ -36,6 +38,7 @@ import { registerToolsMcp } from "./tools-mcp.ts";
 import { registerCredentialsApi } from "./credentials-api.ts";
 import { registerFilesMcp } from "./files-mcp.ts";
 import { registerMcpProxy } from "./mcp-proxy.ts";
+import { registerVncProxy, type VncProxyController } from "./vnc-proxy.ts";
 import {
   ALLOWED_IMAGE_MIMES,
   UploadError,
@@ -139,10 +142,39 @@ export async function createApp(
   // The default model is always part of the whitelist.
   const allowedModels = new Set(settings.models);
   const modelAllowed = (model: string): boolean => allowedModels.size === 0 || allowedModels.has(model);
+  // Browser backend configuration (extension vs legacy Selenium). Settings may
+  // be built programmatically in tests; fall back to the process env, and feed
+  // the same effective env to the tool registry and the runner.
+  const browserBackend =
+    settings.browserBackend ??
+    (process.env.PI_SANDBOX_BROWSER_BACKEND === "extension" ? "extension" : "selenium");
+  const browserExtUrl =
+    settings.browserExtUrl !== undefined
+      ? settings.browserExtUrl
+      : process.env.PI_SANDBOX_BROWSER_EXT_URL ||
+        (browserBackend === "extension" ? process.env.PI_SANDBOX_BROWSER_URL || null : null);
+  const browserControlSecret =
+    settings.browserControlSecret ?? process.env.ISIDORE_BROWSER_CONTROL_SECRET ?? process.env.BROWSER_CONTROL_SECRET ?? "";
+  const browserControlSecretFile =
+    settings.browserControlSecretFile !== undefined
+      ? settings.browserControlSecretFile
+      : process.env.ISIDORE_BROWSER_CONTROL_SECRET_FILE ||
+        (browserExtUrl ? "/state/browser-shared/control-secret" : null);
+  if (browserExtUrl && !browserControlSecret && !browserControlSecretFile) {
+    console.error(
+      "isidore: WARNING: browser extension backend is configured but neither ISIDORE_BROWSER_CONTROL_SECRET nor ISIDORE_BROWSER_CONTROL_SECRET_FILE is set; browser control/VNC requests will not authenticate.",
+    );
+  }
+  const serviceEnv: NodeJS.ProcessEnv = { ...process.env };
+  serviceEnv.PI_SANDBOX_BROWSER_BACKEND = browserBackend;
+  if (browserExtUrl) serviceEnv.PI_SANDBOX_BROWSER_EXT_URL = browserExtUrl;
+  else delete serviceEnv.PI_SANDBOX_BROWSER_EXT_URL;
+  const browserUpstreamUrl = (): string | null =>
+    browserExtUrl ?? (browserBackend === "extension" ? process.env.PI_SANDBOX_BROWSER_URL ?? null : null);
   // Tool registry (Phase 2): the runner composes each task's tools at spawn
   // and copies command sources into the read-only per-conversation tool-cache.
   // env + port feed builtinManifests (builtin:tools URL fallback, Phase 3).
-  const registry = new ToolRegistry(toolsDir(settings), process.env, settings.port);
+  const registry = new ToolRegistry(toolsDir(settings), serviceEnv, settings.port);
   const toolCacheRoot = toolCacheDir(settings);
   // Credential/config store (Phase 1): 0600 files under the state dir, outside
   // the Landlock sandbox rules. Secrets are write-only via /api/credentials;
@@ -192,6 +224,7 @@ export async function createApp(
 
   const runnerOptions = {
     store,
+    baseEnv: serviceEnv,
     workspaceRoot: workspacesDir(settings),
     workerScript: settings.workerScript,
     workerBin: settings.workerBin,
@@ -237,7 +270,7 @@ export async function createApp(
     void bot.run();
   }
 
-  const app = Fastify({ logger: true });
+  const app = Fastify({ logger: true, routerOptions: { maxParamLength: 2048 } });
 
   // The web UI's fetch helper always sends Content-Type: application/json,
   // even for bodyless requests (tool delete/reject/disable/enable, task
@@ -260,6 +293,54 @@ export async function createApp(
       done(null, body);
     });
   }
+
+  // Browser extension backend (Phase 2): reverse-proxy /mcp/browser to the
+  // headed Firefox extension container, intercept browser_handoff /
+  // browser_evaluate through the approvals channel, and expose the noVNC
+  // live-view / control tunnel behind signed task-scoped tokens.
+  let browserHandoff!: BrowserHandoffManager;
+  const liveViewTokens = new LiveViewTokenRegistry({
+    secret: settings.liveViewSecret ?? undefined,
+    isHandoffActive: (taskId) => browserHandoff.isHandoffActive(taskId),
+  });
+  let vncProxyController: VncProxyController | null = null;
+  browserHandoff = new BrowserHandoffManager({
+    approvals,
+    liveViewTokens,
+    store,
+    tokens,
+    adminToken,
+    audit: (entry) => credentials.audit({ kind: "browser_handoff", actor: "system", ...entry }),
+    onApprovalCreated: (approval) => {
+      void bot?.notifyApproval(approval);
+    },
+    controlSecret: browserControlSecret,
+    controlSecretFile: browserControlSecretFile,
+    isExtensionEnabledForTask: (taskId, root) =>
+      settings.browserBackend === "extension" ||
+      browserBackend === "extension" ||
+      Boolean(store.get(root)?.extensions?.includes("browser_extension")) ||
+      Boolean(store.get(taskId)?.extensions?.includes("browser_extension")),
+    getUpstreamUrl: browserUpstreamUrl,
+    onCloseControlSockets: (taskId) => vncProxyController?.closeControlSockets(taskId),
+  });
+  vncProxyController = registerVncProxy(app, {
+    liveViewTokens,
+    tokens,
+    adminToken,
+    getUpstreamUrl: browserUpstreamUrl,
+    controlSecret: browserControlSecret,
+    controlSecretFile: browserControlSecretFile,
+    isHandoffActive: (taskId) => browserHandoff.isHandoffActive(taskId),
+  });
+  registerBrowserHandoffRoutes(app, {
+    manager: browserHandoff,
+    approvals,
+    tokens,
+    adminToken,
+    store,
+    liveViewTokens,
+  });
 
   // Tools authoring MCP (Phase 3): stateless streamable-HTTP JSON-RPC, scoped
   // to the caller's conversation via the same resolveAuth as the REST API.
@@ -391,6 +472,7 @@ export async function createApp(
       telegram: Boolean(settings.telegramToken),
       telegram_mode: bot?.mode ?? null,
       optional_extensions: OPTIONAL_EXTENSIONS,
+      browser_handoff_enabled: Boolean(browserUpstreamUrl()),
       categories: categoriesSummary(),
       categories_enabled: currentCategories() !== null,
       default_category: currentCategories()?.default_category ?? null,

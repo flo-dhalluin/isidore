@@ -190,6 +190,15 @@ export class ApprovalLimitError extends Error {
   }
 }
 
+export type ApprovalKind = "approval" | "browser_handoff";
+
+export interface BrowserHandoffMeta {
+  task_id: string;
+  mode?: string;
+  live_view_path?: string;
+  instructions?: string;
+}
+
 export interface ApprovalRequest {
   /** Short lowercase hex (see APPROVAL_ID_RE); never carries token material. */
   id: string;
@@ -204,6 +213,10 @@ export interface ApprovalRequest {
   summary_source: SummarySource;
   /** Sanitized, bounded parameters. The declarative path never includes secrets. */
   args: Record<string, unknown>;
+  /** Optional approval flavour; absent on ordinary approvals. */
+  kind?: ApprovalKind;
+  /** Browser handoff metadata; only present for kind "browser_handoff". */
+  handoff?: BrowserHandoffMeta;
   status: ApprovalStatus;
   created_at: string;
   /** created_at + timeout; the wait resolves "expired" at this point. */
@@ -224,6 +237,8 @@ export interface ApprovalCreateInput {
   summary_source?: SummarySource;
   args?: unknown;
   timeout_seconds?: unknown;
+  kind?: ApprovalKind;
+  handoff?: BrowserHandoffMeta;
 }
 
 export interface ApprovalStoreOptions {
@@ -420,6 +435,10 @@ export class ApprovalStore {
       created_at: utcnow(),
       expires_at: isoMicros(now + timeout * 1000),
     };
+    // Only attach the optional fields when supplied so ordinary approval
+    // records (and existing deepEqual expectations) remain byte-identical.
+    if (input.kind !== undefined) record.kind = input.kind;
+    if (input.handoff !== undefined) record.handoff = input.handoff;
     this.records.set(record.id, record);
     this.persist();
     this.emitAudit({

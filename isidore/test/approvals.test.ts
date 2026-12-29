@@ -1317,3 +1317,49 @@ test("sanitizeApprovalText strips control/format chars and caps length", () => {
   assert.equal(sanitizeApprovalText(undefined, 10), "");
   assert.equal(MAX_SUMMARY_LENGTH, 500);
 });
+test("browser_handoff and browser_evaluate MCP tools emit approval_wait so the task timeout is excluded", () => {
+  const dir = tempDir();
+  try {
+    const handlers = new Map<string, Array<(event: unknown) => unknown>>();
+    const pi = {
+      registerTool: () => undefined,
+      registerMcpServer: () => undefined,
+      unregisterMcpServer: () => undefined,
+      on: (event: string, handler: (event: unknown) => unknown) => {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+        return () => {};
+      },
+    } as unknown as ExtensionAPI;
+    const waits: ApprovalWaitEvent[] = [];
+    createRegistryExtension({
+      tools: [],
+      cwd: dir,
+      onApprovalWait: (event) => waits.push(event),
+    })(pi);
+    const fire = (event: string, payload: unknown): void => {
+      for (const handler of handlers.get(event) ?? []) handler(payload);
+    };
+    for (const [index, toolName] of ["mcp__browser__browser_handoff", "mcp__browser__browser_evaluate"].entries()) {
+      const callId = `call-browser-${index}`;
+      fire("tool_execution_start", { type: "tool_execution_start", toolCallId: callId, toolName, args: {} });
+      fire("tool_execution_end", { type: "tool_execution_end", toolCallId: callId, toolName, result: {}, isError: false });
+    }
+    // Unrelated browser tools do not pause the timeout.
+    fire("tool_execution_start", { type: "tool_execution_start", toolCallId: "call-snap", toolName: "mcp__browser__browser_snapshot", args: {} });
+    fire("tool_execution_end", { type: "tool_execution_end", toolCallId: "call-snap", toolName: "mcp__browser__browser_snapshot", result: {}, isError: false });
+
+    assert.deepEqual(
+      waits.map((event) => `${event.phase}:${event.toolId}:${event.toolName}:${event.approvalId}`),
+      [
+        "start:builtin:browser:mcp__browser__browser_handoff:call-browser-0",
+        "end:builtin:browser:mcp__browser__browser_handoff:call-browser-0",
+        "start:builtin:browser:mcp__browser__browser_evaluate:call-browser-1",
+        "end:builtin:browser:mcp__browser__browser_evaluate:call-browser-1",
+      ],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

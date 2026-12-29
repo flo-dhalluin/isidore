@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import net from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1925,6 +1927,131 @@ test("category-model-driven vision gating applies to task creation and followup 
     assert.equal(followupTask.status, "succeeded", followupTask.error ?? "");
   } finally {
     await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function rawUpgradeStatus(port: number, pathName: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    let buffer = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error("upgrade timeout"));
+    }, 2000);
+    socket.on("connect", () => {
+      const key = randomBytes(16).toString("base64");
+      socket.write(
+        `GET ${pathName} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("latin1");
+      const match = /^HTTP\/1\.[01] (\d{3})/.exec(buffer);
+      if (!match) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(Number(match[1]));
+    });
+    socket.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+test("/api/info exposes browser_handoff_enabled and createApp mounts browser handoff routes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-browser-"));
+  try {
+    const disabled = await createApp(settingsFor(dir));
+    try {
+      const info = await disabled.app.inject({ method: "GET", url: "/api/info", headers: adminAuth });
+      assert.equal(info.statusCode, 200);
+      assert.equal(info.json().browser_handoff_enabled, false);
+    } finally {
+      await disabled.app.close();
+    }
+
+    const settings: Settings = {
+      ...settingsFor(dir),
+      browserBackend: "extension",
+      browserExtUrl: "http://127.0.0.1:9/mcp",
+      browserControlSecret: "control-secret",
+      liveViewSecret: "live-view-secret",
+    };
+    const { app } = await createApp(settings);
+    try {
+      const info = await app.inject({ method: "GET", url: "/api/info", headers: adminAuth });
+      assert.equal(info.statusCode, 200);
+      assert.equal(info.json().browser_handoff_enabled, true);
+
+      const unauthViewer = await app.inject({
+        method: "GET",
+        url: "/api/tasks/t_x/browser/viewer?token=must-not-leak",
+      });
+      assert.equal(unauthViewer.statusCode, 401);
+      assert.ok(!unauthViewer.body.includes("must-not-leak"));
+      const viewer = await app.inject({ method: "GET", url: "/api/tasks/t_x/browser/viewer", headers: adminAuth });
+      assert.equal(viewer.statusCode, 200);
+      assert.match(String(viewer.headers["content-type"]), /text\/html/);
+      assert.match(viewer.body, /novnc\/vnc\.html/);
+      assert.match(viewer.body, /view_only=true/);
+
+      const getMcp = await app.inject({ method: "GET", url: "/mcp/browser" });
+      assert.equal(getMcp.statusCode, 405);
+      const postMcp = await app.inject({
+        method: "POST",
+        url: "/mcp/browser",
+        headers: { ...adminAuth, "x-isidore-task-id": "t_x" },
+        payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+      });
+      assert.ok(postMcp.statusCode === 502 || postMcp.statusCode === 503, `got ${postMcp.statusCode}`);
+
+      await app.listen({ port: 0, host: "127.0.0.1" });
+      const port = (app.server.address() as { port: number }).port;
+      assert.equal(await rawUpgradeStatus(port, "/api/tasks/t_x/browser/vnc/ws"), 401);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/api/info derives browser_handoff_enabled from process.env fallback in createApp", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "isidore-server-browser-env-"));
+  const saved = {
+    backend: process.env.PI_SANDBOX_BROWSER_BACKEND,
+    url: process.env.PI_SANDBOX_BROWSER_URL,
+    extUrl: process.env.PI_SANDBOX_BROWSER_EXT_URL,
+  };
+  try {
+    // settingsFor() deliberately omits browser fields: createApp must resolve
+    // the extension upstream from process.env.
+    process.env.PI_SANDBOX_BROWSER_BACKEND = "extension";
+    process.env.PI_SANDBOX_BROWSER_URL = "http://127.0.0.1:9/mcp";
+    delete process.env.PI_SANDBOX_BROWSER_EXT_URL;
+    const { app } = await createApp(settingsFor(dir));
+    try {
+      const info = await app.inject({ method: "GET", url: "/api/info", headers: adminAuth });
+      assert.equal(info.statusCode, 200);
+      assert.equal(info.json().browser_handoff_enabled, true);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    if (saved.backend === undefined) delete process.env.PI_SANDBOX_BROWSER_BACKEND;
+    else process.env.PI_SANDBOX_BROWSER_BACKEND = saved.backend;
+    if (saved.url === undefined) delete process.env.PI_SANDBOX_BROWSER_URL;
+    else process.env.PI_SANDBOX_BROWSER_URL = saved.url;
+    if (saved.extUrl === undefined) delete process.env.PI_SANDBOX_BROWSER_EXT_URL;
+    else process.env.PI_SANDBOX_BROWSER_EXT_URL = saved.extUrl;
     rmSync(dir, { recursive: true, force: true });
   }
 });
